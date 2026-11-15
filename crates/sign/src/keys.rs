@@ -422,15 +422,23 @@ impl PublicKey {
     }
 
     /// A key store's signature as a CMS signature carries it: RSA unchanged, ECDSA's fixed-size
-    /// `r ‖ s` (what CNG returns) as a DER `ECDSA-Sig-Value`. Keys [`Self::store_signing_key`]
-    /// rejects give [`SignError::Unsupported`].
+    /// `r ‖ s` (what CNG and PKCS #11 return) or non-canonical DER as a canonical DER
+    /// `ECDSA-Sig-Value`. Keys [`Self::store_signing_key`] rejects give [`SignError::Unsupported`].
     pub fn store_signature_der(&self, raw: &[u8]) -> Result<Vec<u8>, SignError> {
         match self {
             PublicKey::Rsa { .. } => Ok(raw.to_vec()),
             PublicKey::P256(_) => p256::ecdsa::Signature::from_slice(raw)
+                .or_else(|e| {
+                    let rs = ecdsa_der_to_rs(raw, 32).ok_or(e)?;
+                    p256::ecdsa::Signature::from_slice(&rs)
+                })
                 .map(|s| s.to_der().as_bytes().to_vec())
                 .map_err(|e| SignError::Crypto(format!("the key store returned an invalid P-256 signature: {e}"))),
             PublicKey::P384(_) => p384::ecdsa::Signature::from_slice(raw)
+                .or_else(|e| {
+                    let rs = ecdsa_der_to_rs(raw, 48).ok_or(e)?;
+                    p384::ecdsa::Signature::from_slice(&rs)
+                })
                 .map(|s| s.to_der().as_bytes().to_vec())
                 .map_err(|e| SignError::Crypto(format!("the key store returned an invalid P-384 signature: {e}"))),
             PublicKey::P521(_)
@@ -516,6 +524,27 @@ fn shared_scheme(scheme: Scheme) -> craft_pkcs7::keys::Scheme {
         Scheme::Ecdsa => Shared::Ecdsa,
         Scheme::Ed25519 => Shared::Ed25519,
     }
+}
+
+/// Extracts fixed-width `r ‖ s` from a DER `SEQUENCE { INTEGER r, INTEGER s }` (allowing non-minimal integers).
+fn ecdsa_der_to_rs(sig: &[u8], field_len: usize) -> Option<Vec<u8>> {
+    let pad = |int: &[u8]| -> Option<Vec<u8>> {
+        let int = int.get(int.iter().position(|b| *b != 0).unwrap_or(int.len())..).unwrap_or_default();
+        let zeros = field_len.checked_sub(int.len())?;
+        Some(std::iter::repeat_n(0u8, zeros).chain(int.iter().copied()).collect())
+    };
+    let (t, rest) = Tlv::parse(sig).ok()?;
+    if t.tag != tag::SEQUENCE || !rest.iter().all(|b| *b == 0) {
+        return None;
+    }
+    let parts = t.children().ok()?;
+    let [r, s] = parts.as_slice() else { return None };
+    if r.tag != tag::INTEGER || s.tag != tag::INTEGER {
+        return None;
+    }
+    let mut out = pad(r.value)?;
+    out.extend(pad(s.value)?);
+    Some(out)
 }
 
 enum Inner {

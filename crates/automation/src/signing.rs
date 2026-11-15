@@ -181,23 +181,86 @@ impl Automation {
         Ok(json!({ "path": path.to_string_lossy(), "certificate": cert_json(&id.certificate) }))
     }
 
-    /// The digital ID `id` names: a .p12/.pfx file opened with `password`, or an OS key store
-    /// identity (`keychain:` on macOS, `windows:` on Windows).
+    pub(crate) fn sign_token_ids(&self, a: &Args) -> Result<Value> {
+        let module = match a.opt_str("module")? {
+            Some(m) => Some(self.resolve(m, false)?),
+            None => None,
+        };
+        let pin = a.opt_str("password")?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let (ids, unusable): (Vec<Value>, Vec<Value>) = {
+            let listing = match &module {
+                Some(m) => sign::pkcs11::list_module_with_pin(m, pin).map_err(failed)?,
+                None => sign::pkcs11::list(&[]).map_err(failed)?,
+            };
+            let ids = listing
+                .ids
+                .iter()
+                .map(|id| json!({ "id": sign::pkcs11::reference(&id.certificate), "certificate": cert_json(&id.certificate) }))
+                .collect();
+            let unusable = listing
+                .unusable
+                .iter()
+                .map(|u| json!({ "subject": u.subject, "sha256": u.fingerprint, "reason": u.reason, "no_private_key": u.no_private_key }))
+                .collect();
+            (ids, unusable)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (ids, unusable): (Vec<Value>, Vec<Value>) = {
+            let _ = (module, pin);
+            (Vec::new(), Vec::new())
+        };
+        Ok(json!({ "count": ids.len(), "ids": ids, "unusable": unusable }))
+    }
+
+    /// The digital ID `id` names: a .p12/.pfx file opened with `password`, a PKCS #11 smart card
+    /// or token (`pkcs11:`), or an OS key store identity (`keychain:` on macOS, `windows:` on
+    /// Windows).
     fn open_id(&self, a: &Args) -> Result<DigitalId> {
+        let id_str = a.str("id")?;
+        if a.opt_str("module")?.is_some() && !id_str.starts_with("pkcs11:") {
+            return Err(bad("module is only used when id starts with pkcs11:"));
+        }
+        if a.opt_str("signature_pin")?.is_some() && !id_str.starts_with("pkcs11:") {
+            return Err(bad("signature_pin is only used when id starts with pkcs11:"));
+        }
         // A macOS Keychain identity: "keychain:<fingerprint>" or "keychain:<common name>".
-        if let Some(r) = a.str("id")?.strip_prefix("keychain:") {
+        if let Some(r) = id_str.strip_prefix("keychain:") {
             #[cfg(target_os = "macos")]
             return sign::keychain::find(&format!("keychain:{r}")).map_err(failed);
             #[cfg(not(target_os = "macos"))]
             return Err(failed(format!("keychain:{r}: Keychain identities are only available on macOS")));
         }
-        if let Some(r) = a.str("id")?.strip_prefix("windows:") {
+        if let Some(r) = id_str.strip_prefix("windows:") {
             #[cfg(target_os = "windows")]
             return sign::windows::find(&format!("windows:{r}")).map_err(failed);
             #[cfg(not(target_os = "windows"))]
             return Err(failed(format!("windows:{r}: Windows certificate store identities are only available on Windows")));
         }
-        let path = self.resolve(a.str("id")?, false)?;
+        if let Some(r) = id_str.strip_prefix("pkcs11:") {
+            let card_pin = a.opt_str("password")?;
+            let sig_pin = a.opt_str("signature_pin")?;
+            let modules = match a.opt_str("module")? {
+                Some(m) => {
+                    let path = self.resolve(m, false)?;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    sign::pkcs11::list_module_with_pin(&path, card_pin).map_err(failed)?;
+                    vec![path]
+                }
+                None => Vec::new(),
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            return sign::pkcs11::find_with_pins(&format!("pkcs11:{r}"), card_pin, sig_pin, &modules).map_err(|e| match e {
+                sign::SignError::WrongPassword => bad("the digital ID password is incorrect"),
+                e => failed(e),
+            });
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = (card_pin, sig_pin, modules);
+                return Err(failed(format!("pkcs11:{r}: PKCS #11 smart card and token identities are not available on WebAssembly")));
+            }
+        }
+        let path = self.resolve(id_str, false)?;
         let bytes = crate::read_input(&path)?;
         sign::pkcs12::open(&bytes, a.opt_str("password")?.unwrap_or("")).map_err(|e| match e {
             sign::SignError::WrongPassword => bad("the digital ID password is incorrect"),
@@ -294,6 +357,7 @@ impl Automation {
         let signed = self.session.sign(doc_id, &id, opts).map_err(|e| match e {
             // A graphic the signer refuses is the caller's to fix.
             pdfcraft_engine::EditError::Sign(m) if m.starts_with("the signature graphic") => bad(m),
+            pdfcraft_engine::EditError::Sign(m) if m.contains("password is incorrect") => bad(m),
             e => failed(e),
         });
         let signed = match signed {

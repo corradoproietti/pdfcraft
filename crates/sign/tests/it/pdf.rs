@@ -3838,3 +3838,429 @@ fn the_catalogs_perms_do_not_change_under_no_changes() {
         );
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pkcs11_external_keys_and_module_discovery_sign_and_validate() {
+    use pdfcraft_sign::keys::{DigestAlg, ExternalKey, PrivateKey};
+    use pdfcraft_sign::{DigitalId, SignError, der, pkcs11};
+
+    struct TokenKeyProxy {
+        pkcs8: Vec<u8>,
+    }
+    impl ExternalKey for TokenKeyProxy {
+        fn sign(&self, alg: DigestAlg, msg: &[u8]) -> Result<Vec<u8>, SignError> {
+            let inner = PrivateKey::from_pkcs8(&self.pkcs8)?;
+            let sig = inner.sign(alg, msg)?;
+            if matches!(inner.public_key(), pdfcraft_sign::PublicKey::Rsa { .. }) {
+                return Ok(sig);
+            }
+            // Convert DER `SEQUENCE { r INTEGER, s INTEGER }` to raw `r ‖ s` as PKCS #11 CKM_ECDSA returns,
+            // then pass through `PublicKey::store_signature_der` just as `Pkcs11Key::sign` does.
+            let children = der::Tlv::parse_all(&sig)?.children()?;
+            let width = match inner.public_key() {
+                pdfcraft_sign::PublicKey::P384(_) => 48,
+                _ => 32,
+            };
+            let r_trim = children[0].uint_bytes();
+            let s_trim = children[1].uint_bytes();
+            let mut raw = vec![0u8; width * 2];
+            raw[width - r_trim.len()..width].copy_from_slice(r_trim);
+            raw[width * 2 - s_trim.len()..].copy_from_slice(s_trim);
+            inner.public_key().store_signature_der(&raw)
+        }
+    }
+
+    for fixture_name in ["ec-p256.p12", "rsa-aes.p12"] {
+        let base_id = pkcs12::open(&data(fixture_name), "test").unwrap();
+        let public = base_id.certificate.public_key.clone();
+        let key = PrivateKey::external(public, Arc::new(TokenKeyProxy { pkcs8: base_id.key.pkcs8().to_vec() }));
+        assert!(key.is_external());
+        let token_id =
+            DigitalId { key, certificate: base_id.certificate.clone(), chain: base_id.chain.clone(), friendly_name: Some("Token Signer".into()) };
+        assert!(pkcs11::reference(&token_id.certificate).starts_with("pkcs11:"));
+        let signed = pdfcraft_sign::sign(&open(&fixture()), &token_id, &opts()).unwrap();
+        let trust = TrustStore { certs: vec![token_id.certificate.clone()], lists: Vec::new() };
+        let s = signatures(&open(&signed), &signed, &trust).into_iter().find(|s| s.signed).unwrap();
+        assert_eq!((s.status, s.modification), (Status::Valid, Modification::None), "{fixture_name}: {:?}", s.details);
+    }
+
+    let listing = pkcs11::list(&[]).unwrap();
+    for id in &listing.ids {
+        assert!(pkcs11::reference(&id.certificate).starts_with("pkcs11:"));
+    }
+    assert!(pkcs11::find("pkcs11:0000000000000000000000000000000000000000000000000000000000000000", None, &[]).is_err());
+
+    // End-to-end test through a real dynamically loaded PKCS #11 module (.so/.dylib)
+    // emulating a dual-PIN CNS/QES smart card:
+    // - Card PIN (PIN Carta, CKU_USER = "111111") is optional;
+    // - Signature PIN (PIN Firma, CKU_CONTEXT_SPECIFIC = "222222" after C_SignInit) is mandatory;
+    // - "CNS0" authentication certificate is skipped in favor of "Firma Qualificata".
+    if let Some(so_path) = build_test_pkcs11_module() {
+        let mod_listing = pkcs11::list_module(&so_path).unwrap();
+        assert_eq!(mod_listing.ids.len(), 1, "expected 1 signing identity ('Firma Qualificata', skipping 'CNS0')");
+        let cert_ref = pkcs11::reference(&mod_listing.ids[0].certificate);
+        assert!(cert_ref.starts_with("pkcs11:"));
+
+        // 1. Optional Card PIN omitted (None) + mandatory Signature PIN ("222222") signs and validates as Valid.
+        let sig_only_id = pkcs11::find_with_pins(&cert_ref, None, Some("222222"), std::slice::from_ref(&so_path)).unwrap();
+        assert!(sig_only_id.key.is_external());
+        let signed = pdfcraft_sign::sign(&open(&fixture()), &sig_only_id, &opts()).unwrap();
+        let trust = TrustStore { certs: vec![sig_only_id.certificate.clone()], lists: Vec::new() };
+        let s = signatures(&open(&signed), &signed, &trust).into_iter().find(|s| s.signed).unwrap();
+        assert_eq!((s.status, s.modification), (Status::Valid, Modification::None), "{:?}", s.details);
+
+        // 2. Wrong Card PIN (PIN Carta) when provided must fail with WrongPassword.
+        let bad_card_id = pkcs11::find_with_pins(&cert_ref, Some("999999"), Some("222222"), std::slice::from_ref(&so_path)).unwrap();
+        let err = pdfcraft_sign::sign(&open(&fixture()), &bad_card_id, &opts()).unwrap_err();
+        assert!(matches!(err, SignError::WrongPassword), "expected WrongPassword for bad Card PIN, got: {err:?}");
+
+        // 3. Omitted Card PIN (None) + wrong Signature PIN ("999999") must fail with WrongPassword.
+        let bad_sig_id = pkcs11::find_with_pins(&cert_ref, None, Some("999999"), std::slice::from_ref(&so_path)).unwrap();
+        let err = pdfcraft_sign::sign(&open(&fixture()), &bad_sig_id, &opts()).unwrap_err();
+        assert!(matches!(err, SignError::WrongPassword), "expected WrongPassword for bad Signature PIN, got: {err:?}");
+
+        // 4. Both Card PIN ("111111") + Signature PIN ("222222") provided signs and validates as Valid.
+        let cn_ref = format!("pkcs11:{}", mod_listing.ids[0].certificate.display_name());
+        let good_id = pkcs11::find_with_pins(&cn_ref, Some("111111"), Some("222222"), std::slice::from_ref(&so_path)).unwrap();
+        assert!(good_id.key.is_external());
+        let signed = pdfcraft_sign::sign(&open(&fixture()), &good_id, &opts()).unwrap();
+        let s = signatures(&open(&signed), &signed, &trust).into_iter().find(|s| s.signed).unwrap();
+        assert_eq!((s.status, s.modification), (Status::Valid, Modification::None), "{:?}", s.details);
+        let _ = std::fs::remove_file(&so_path);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_test_pkcs11_module() -> Option<std::path::PathBuf> {
+    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        return None;
+    }
+    let base_id = pkcs12::open(&data("rsa-aes.p12"), "test").unwrap();
+    let cert_der = &base_id.certificate.raw;
+    let p8 = der::Tlv::parse_all(base_id.key.pkcs8()).unwrap().children().unwrap();
+    let rsa_seq = p8[2].inner().unwrap().children().unwrap();
+    let rsa_n = rsa_seq[1].uint_bytes();
+    let rsa_d = rsa_seq[3].uint_bytes();
+    assert_eq!(rsa_n.len(), 256);
+    assert_eq!(rsa_d.len(), 256);
+
+    let fmt_bytes = |bytes: &[u8]| bytes.iter().map(|b| format!("0x{b:02x}")).collect::<Vec<_>>().join(", ");
+    let dir = std::env::temp_dir().join(format!("pdfcraft_pkcs11_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let c_path = dir.join("mock_pkcs11.c");
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let so_path = dir.join(format!("libmock_pkcs11.{ext}"));
+
+    let c_src = format!(
+        r#"#include <stdint.h>
+#include <string.h>
+
+typedef unsigned long CK_ULONG;
+typedef uint8_t CK_BYTE;
+typedef uint8_t CK_UTF8CHAR;
+typedef uint8_t CK_BBOOL;
+typedef CK_ULONG CK_RV;
+typedef CK_ULONG CK_SLOT_ID;
+typedef CK_ULONG CK_SESSION_HANDLE;
+typedef CK_ULONG CK_OBJECT_HANDLE;
+typedef CK_ULONG CK_USER_TYPE;
+typedef CK_ULONG CK_FLAGS;
+typedef CK_ULONG CK_ATTRIBUTE_TYPE;
+typedef struct {{ CK_BYTE major; CK_BYTE minor; }} CK_VERSION;
+typedef struct {{
+    CK_VERSION cryptokiVersion;
+    CK_UTF8CHAR manufacturerID[32];
+    CK_FLAGS flags;
+    CK_UTF8CHAR libraryDescription[32];
+    CK_VERSION libraryVersion;
+}} CK_INFO;
+typedef struct {{
+    CK_UTF8CHAR label[32];
+    CK_UTF8CHAR manufacturerID[32];
+    CK_UTF8CHAR model[16];
+    CK_BYTE serialNumber[16];
+    CK_FLAGS flags;
+    CK_ULONG ulMaxSessionCount;
+    CK_ULONG ulSessionCount;
+    CK_ULONG ulMaxRwSessionCount;
+    CK_ULONG ulRwSessionCount;
+    CK_ULONG ulMaxPinLen;
+    CK_ULONG ulMinPinLen;
+    CK_ULONG ulTotalPublicMemory;
+    CK_ULONG ulFreePublicMemory;
+    CK_ULONG ulTotalPrivateMemory;
+    CK_ULONG ulFreePrivateMemory;
+    CK_VERSION hardwareVersion;
+    CK_VERSION firmwareVersion;
+    CK_BYTE utcTime[16];
+}} CK_TOKEN_INFO;
+typedef struct {{
+    CK_ATTRIBUTE_TYPE type;
+    void *pValue;
+    CK_ULONG ulValueLen;
+}} CK_ATTRIBUTE;
+typedef struct {{
+    CK_ULONG mechanism;
+    void *pParameter;
+    CK_ULONG ulParameterLen;
+}} CK_MECHANISM;
+
+static const uint8_t CERT_DER[{cert_len}] = {{ {cert_hex} }};
+static const uint8_t RSA_N[256] = {{ {n_hex} }};
+static const uint8_t RSA_D[256] = {{ {d_hex} }};
+static const uint8_t KEY_ID_SIG[1] = {{ 0x01 }};
+static const uint8_t KEY_ID_CNS[1] = {{ 0x02 }};
+static const char LABEL_SIG[] = "Firma Qualificata";
+static const char LABEL_CNS[] = "CNS0";
+
+static int g_user_logged_in = 0;
+static int g_sig_logged_in = 0;
+static int g_sign_active = 0;
+static uint8_t g_sign_buf[256];
+static CK_ULONG g_sign_buf_len = 0;
+static CK_ULONG g_find_class = 0;
+static int g_find_done = 0;
+
+static void sub256(uint8_t *a, const uint8_t *b) {{
+    int borrow = 0;
+    for (int i = 255; i >= 0; i--) {{
+        int d = (int)a[i] - (int)b[i] - borrow;
+        if (d < 0) {{ d += 256; borrow = 1; }} else {{ borrow = 0; }}
+        a[i] = (uint8_t)d;
+    }}
+}}
+static void add_mod256(uint8_t *r, const uint8_t *x, const uint8_t *n) {{
+    int carry = 0;
+    for (int i = 255; i >= 0; i--) {{
+        int s = (int)r[i] + (int)x[i] + carry;
+        r[i] = (uint8_t)(s & 0xff);
+        carry = s >> 8;
+    }}
+    if (carry || memcmp(r, n, 256) >= 0) sub256(r, n);
+}}
+static void mul_mod256(uint8_t *out, const uint8_t *a, const uint8_t *b, const uint8_t *n) {{
+    uint8_t r[256] = {{0}};
+    for (int i = 0; i < 2048; i++) {{
+        add_mod256(r, r, n);
+        if ((a[i >> 3] >> (7 - (i & 7))) & 1) add_mod256(r, b, n);
+    }}
+    memcpy(out, r, 256);
+}}
+static void modexp256(uint8_t *out, const uint8_t *base, const uint8_t *exp, const uint8_t *n) {{
+    uint8_t r[256] = {{0}};
+    r[255] = 1;
+    for (int i = 0; i < 2048; i++) {{
+        mul_mod256(r, r, r, n);
+        if ((exp[i >> 3] >> (7 - (i & 7))) & 1) mul_mod256(r, r, base, n);
+    }}
+    memcpy(out, r, 256);
+}}
+
+static CK_RV C_Initialize(void *a) {{ (void)a; g_user_logged_in = 0; g_sig_logged_in = 0; g_sign_active = 0; return 0; }}
+static CK_RV C_Finalize(void *a) {{ (void)a; g_user_logged_in = 0; g_sig_logged_in = 0; g_sign_active = 0; return 0; }}
+static CK_RV C_GetInfo(CK_INFO *p) {{
+    if (!p) return 0x7;
+    memset(p, 0, sizeof(*p));
+    p->cryptokiVersion.major = 2; p->cryptokiVersion.minor = 40;
+    return 0;
+}}
+static CK_RV C_GetSlotList(CK_BBOOL tokenPresent, CK_SLOT_ID *pSlotList, CK_ULONG *pulCount) {{
+    (void)tokenPresent;
+    if (!pulCount) return 0x7;
+    if (!pSlotList) {{ *pulCount = 1; return 0; }}
+    if (*pulCount < 1) {{ *pulCount = 1; return 0x150; }}
+    pSlotList[0] = 1;
+    *pulCount = 1;
+    return 0;
+}}
+static CK_RV C_GetTokenInfo(CK_SLOT_ID slotID, CK_TOKEN_INFO *pInfo) {{
+    if (slotID != 1 || !pInfo) return 0x3;
+    memset(pInfo, 0, sizeof(*pInfo));
+    memcpy(pInfo->label, "CNS Smart Card                  ", 32);
+    pInfo->flags = 0x00000404UL; /* CKF_TOKEN_INITIALIZED | CKF_LOGIN_REQUIRED */
+    pInfo->ulMaxPinLen = 8;
+    pInfo->ulMinPinLen = 4;
+    return 0;
+}}
+static CK_RV C_OpenSession(CK_SLOT_ID s, CK_FLAGS f, void *app, void *n, CK_SESSION_HANDLE *ph) {{
+    (void)s; (void)f; (void)app; (void)n;
+    *ph = 1;
+    return 0;
+}}
+static CK_RV C_CloseSession(CK_SESSION_HANDLE h) {{
+    (void)h;
+    g_user_logged_in = 0;
+    g_sig_logged_in = 0;
+    g_sign_active = 0;
+    return 0;
+}}
+static CK_RV C_Login(CK_SESSION_HANDLE h, CK_USER_TYPE userType, CK_UTF8CHAR *pPin, CK_ULONG ulPinLen) {{
+    (void)h;
+    if (userType == 1) {{ /* CKU_USER: Card PIN (PIN Carta) = "111111" */
+        if (ulPinLen == 6 && memcmp(pPin, "111111", 6) == 0) {{
+            g_user_logged_in = 1;
+            return 0;
+        }}
+        return 0x000000A0UL; /* CKR_PIN_INCORRECT */
+    }}
+    if (userType == 2) {{ /* CKU_CONTEXT_SPECIFIC: Signature PIN (PIN Firma) = "222222" (must follow C_SignInit) */
+        if (!g_sign_active) return 0x000000A0UL;
+        if (ulPinLen == 6 && memcmp(pPin, "222222", 6) == 0) {{
+            g_sig_logged_in = 1;
+            return 0;
+        }}
+        return 0x000000A0UL; /* CKR_PIN_INCORRECT */
+    }}
+    return 0x000000A0UL;
+}}
+static CK_RV C_Logout(CK_SESSION_HANDLE h) {{
+    (void)h;
+    g_user_logged_in = 0;
+    g_sig_logged_in = 0;
+    g_sign_active = 0;
+    return 0;
+}}
+static CK_RV C_FindObjectsInit(CK_SESSION_HANDLE h, CK_ATTRIBUTE *pTemplate, CK_ULONG ulCount) {{
+    (void)h;
+    g_find_class = 0xFFFFFFFFUL;
+    g_find_done = 0;
+    for (CK_ULONG i = 0; i < ulCount; i++) {{
+        if (pTemplate[i].type == 0x00000000UL && pTemplate[i].pValue && pTemplate[i].ulValueLen == sizeof(CK_ULONG)) {{
+            memcpy(&g_find_class, pTemplate[i].pValue, sizeof(CK_ULONG));
+        }}
+    }}
+    return 0;
+}}
+static CK_RV C_FindObjects(CK_SESSION_HANDLE h, CK_OBJECT_HANDLE *phObj, CK_ULONG ulMax, CK_ULONG *pulCount) {{
+    (void)h;
+    if (g_find_done || ulMax == 0) {{ *pulCount = 0; return 0; }}
+    g_find_done = 1;
+    /* Handle 1 = "Firma Qualificata" cert, Handle 2 = "CNS0" auth cert */
+    if (g_find_class == 1) {{
+        phObj[0] = 1;
+        if (ulMax >= 2) {{ phObj[1] = 2; *pulCount = 2; }} else {{ *pulCount = 1; }}
+        return 0;
+    }}
+    if (g_find_class == 3) {{ phObj[0] = 5; *pulCount = 1; return 0; }}
+    *pulCount = 0;
+    return 0;
+}}
+static CK_RV C_FindObjectsFinal(CK_SESSION_HANDLE h) {{ (void)h; return 0; }}
+static CK_RV C_GetAttributeValue(CK_SESSION_HANDLE h, CK_OBJECT_HANDLE obj, CK_ATTRIBUTE *pTemplate, CK_ULONG ulCount) {{
+    (void)h;
+    if (obj != 1 && obj != 2 && obj != 5) return 0x00000082UL; /* CKR_OBJECT_HANDLE_INVALID */
+    CK_RV rv = 0;
+    CK_ULONG obj_class = (obj == 5) ? 3UL : 1UL; /* CKO_PRIVATE_KEY (3) or CKO_CERTIFICATE (1) */
+    CK_ULONG ctype = 0; /* CKC_X_509 */
+    CK_ULONG ktype = 0; /* CKK_RSA */
+    CK_BBOOL btrue = 1;
+    for (CK_ULONG i = 0; i < ulCount; i++) {{
+        const void *src = NULL;
+        CK_ULONG len = 0;
+        if (pTemplate[i].type == 0x00000000UL) {{ src = &obj_class; len = sizeof(CK_ULONG); }}
+        else if ((obj == 1 || obj == 2) && pTemplate[i].type == 0x00000080UL) {{ src = &ctype; len = sizeof(CK_ULONG); }}
+        else if ((obj == 1 || obj == 2) && pTemplate[i].type == 0x00000011UL) {{ src = CERT_DER; len = sizeof(CERT_DER); }}
+        else if ((obj == 1 || obj == 5) && pTemplate[i].type == 0x00000102UL) {{ src = KEY_ID_SIG; len = sizeof(KEY_ID_SIG); }}
+        else if (obj == 2 && pTemplate[i].type == 0x00000102UL) {{ src = KEY_ID_CNS; len = sizeof(KEY_ID_CNS); }}
+        else if ((obj == 1 || obj == 5) && pTemplate[i].type == 0x00000003UL) {{ src = LABEL_SIG; len = sizeof(LABEL_SIG) - 1; }}
+        else if (obj == 2 && pTemplate[i].type == 0x00000003UL) {{ src = LABEL_CNS; len = sizeof(LABEL_CNS) - 1; }}
+        else if (obj == 5 && pTemplate[i].type == 0x00000100UL) {{ src = &ktype; len = sizeof(CK_ULONG); }}
+        else if (obj == 5 && pTemplate[i].type == 0x00000108UL) {{ src = &btrue; len = sizeof(CK_BBOOL); }}
+        else if (obj == 5 && pTemplate[i].type == 0x00000120UL) {{ src = RSA_N; len = sizeof(RSA_N); }}
+        else if (obj == 5 && pTemplate[i].type == 0x00000202UL) {{ src = &btrue; len = sizeof(CK_BBOOL); }}
+        else {{ pTemplate[i].ulValueLen = (CK_ULONG)-1; rv = 0x12; continue; }}
+        if (pTemplate[i].pValue) {{
+            if (pTemplate[i].ulValueLen < len) {{ pTemplate[i].ulValueLen = len; rv = 0x150; continue; }}
+            memcpy(pTemplate[i].pValue, src, len);
+        }}
+        pTemplate[i].ulValueLen = len;
+    }}
+    return rv;
+}}
+static CK_RV C_SignInit(CK_SESSION_HANDLE h, CK_MECHANISM *pMech, CK_OBJECT_HANDLE hKey) {{
+    (void)h; (void)pMech;
+    if (hKey != 5) return 0x00000060UL; /* CKR_KEY_HANDLE_INVALID */
+    g_sign_active = 1;
+    g_sign_buf_len = 0;
+    return 0;
+}}
+static CK_RV C_SignUpdate(CK_SESSION_HANDLE h, CK_BYTE *pPart, CK_ULONG ulPartLen) {{
+    (void)h;
+    if (!g_sign_active) return 0x00000091UL; /* CKR_OPERATION_NOT_INITIALIZED */
+    if (g_sign_buf_len + ulPartLen > sizeof(g_sign_buf)) return 0x150;
+    memcpy(g_sign_buf + g_sign_buf_len, pPart, ulPartLen);
+    g_sign_buf_len += ulPartLen;
+    return 0;
+}}
+static CK_RV C_SignFinal(CK_SESSION_HANDLE h, CK_BYTE *pSig, CK_ULONG *pulSigLen) {{
+    (void)h;
+    if (!g_sign_active) return 0x00000091UL;
+    /* On dual-PIN CNS/QES middlewares, if C_Login(CKU_CONTEXT_SPECIFIC) was not called after C_SignInit,
+       do NOT return CKR_USER_NOT_LOGGED_IN; fail as if an external password dialog was cancelled! */
+    if (!g_sig_logged_in) return 0x00000050UL; /* CKR_FUNCTION_CANCELED */
+    if (!pSig) {{ *pulSigLen = 256; return 0; }}
+    if (*pulSigLen < 256 || g_sign_buf_len > 245) return 0x150;
+    uint8_t em[256];
+    em[0] = 0x00;
+    em[1] = 0x01;
+    memset(em + 2, 0xff, 256 - 3 - g_sign_buf_len);
+    em[256 - 1 - g_sign_buf_len] = 0x00;
+    memcpy(em + 256 - g_sign_buf_len, g_sign_buf, g_sign_buf_len);
+    modexp256(pSig, em, RSA_D, RSA_N);
+    *pulSigLen = 256;
+    g_sig_logged_in = 0;
+    g_sign_active = 0;
+    g_sign_buf_len = 0;
+    return 0;
+}}
+static CK_RV C_Sign(CK_SESSION_HANDLE h, CK_BYTE *pData, CK_ULONG ulDataLen, CK_BYTE *pSig, CK_ULONG *pulSigLen) {{
+    if (!pSig) {{ *pulSigLen = 256; return 0; }}
+    CK_RV rv = C_SignUpdate(h, pData, ulDataLen);
+    if (rv != 0) return rv;
+    return C_SignFinal(h, pSig, pulSigLen);
+}}
+
+typedef struct {{
+    CK_VERSION version;
+    void *funcs[68];
+}} MOCK_FUNC_LIST;
+
+static MOCK_FUNC_LIST g_func_list;
+
+CK_RV C_GetFunctionList(void **ppFunctionList) {{
+    memset(&g_func_list, 0, sizeof(g_func_list));
+    g_func_list.version.major = 2;
+    g_func_list.version.minor = 40;
+    g_func_list.funcs[0] = (void*)C_Initialize;
+    g_func_list.funcs[1] = (void*)C_Finalize;
+    g_func_list.funcs[2] = (void*)C_GetInfo;
+    g_func_list.funcs[3] = (void*)C_GetFunctionList;
+    g_func_list.funcs[4] = (void*)C_GetSlotList;
+    g_func_list.funcs[6] = (void*)C_GetTokenInfo;
+    g_func_list.funcs[12] = (void*)C_OpenSession;
+    g_func_list.funcs[13] = (void*)C_CloseSession;
+    g_func_list.funcs[18] = (void*)C_Login;
+    g_func_list.funcs[19] = (void*)C_Logout;
+    g_func_list.funcs[24] = (void*)C_GetAttributeValue;
+    g_func_list.funcs[26] = (void*)C_FindObjectsInit;
+    g_func_list.funcs[27] = (void*)C_FindObjects;
+    g_func_list.funcs[28] = (void*)C_FindObjectsFinal;
+    g_func_list.funcs[42] = (void*)C_SignInit;
+    g_func_list.funcs[43] = (void*)C_Sign;
+    g_func_list.funcs[44] = (void*)C_SignUpdate;
+    g_func_list.funcs[45] = (void*)C_SignFinal;
+    *ppFunctionList = &g_func_list;
+    return 0;
+}}
+"#,
+        cert_len = cert_der.len(),
+        cert_hex = fmt_bytes(cert_der),
+        n_hex = fmt_bytes(rsa_n),
+        d_hex = fmt_bytes(rsa_d),
+    );
+    std::fs::write(&c_path, c_src).ok()?;
+    let status = std::process::Command::new("cc").args(["-shared", "-fPIC", "-O2", c_path.to_str()?, "-o", so_path.to_str()?]).status().ok()?;
+    let _ = std::fs::remove_file(&c_path);
+    status.success().then_some(so_path)
+}

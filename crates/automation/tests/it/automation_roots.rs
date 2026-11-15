@@ -169,6 +169,8 @@ fn tools_that_read_a_path_are_held_to_the_read_root() {
         ("ocr_recognize_files", json!({"paths": [secret], "folder": s(&base.join("out/ocr"))})),
         ("sign_trust", json!({"paths": [secret]})),
         ("sign_document", json!({"doc": 1, "id": secret, "out": out})),
+        ("sign_document", json!({"doc": 1, "id": "pkcs11:test", "module": secret, "out": out})),
+        ("sign_token_ids", json!({"module": secret})),
         ("text_font_import", json!({"doc": 1, "page": 1, "path": gone})),
         ("text_font_files", json!({"directories": [s(&base.join("outside"))]})),
     ] {
