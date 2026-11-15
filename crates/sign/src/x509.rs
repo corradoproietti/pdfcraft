@@ -683,6 +683,143 @@ pub fn load_certificates(bytes: &[u8]) -> Result<Vec<Certificate>, SignError> {
     Ok(out)
 }
 
+/// Like [`load_certificates`], but skips individual unreadable or malformed blocks inside a
+/// multi-certificate bundle instead of rejecting the whole file.
+pub fn load_certificates_tolerant(bytes: &[u8]) -> Vec<Certificate> {
+    if bytes.first() == Some(&0x30) {
+        return Certificate::parse(bytes).map(|c| vec![c]).or_else(|_| crate::cms::certificate_bundle(bytes)).unwrap_or_default();
+    }
+    let raw_text = String::from_utf8_lossy(bytes);
+    let normalized;
+    let text: &str = if raw_text.contains("\\n-----") || raw_text.contains("-----\\n") {
+        normalized = raw_text.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\"-----BEGIN ", "\n-----BEGIN ");
+        &normalized
+    } else {
+        &raw_text
+    };
+    let mut out = Vec::new();
+    let mut block: Option<(&str, String)> = None;
+    for line in text.lines().map(str::trim) {
+        let line = line.trim_matches(|c| c == '"' || c == ',');
+        if let Some(label) = line.strip_prefix("-----BEGIN ").and_then(|l| l.strip_suffix("-----")) {
+            block = matches!(label, "CERTIFICATE" | "PKCS7" | "CMS").then(|| (label, String::new()));
+        } else if let Some(label) = line.strip_prefix("-----END ").and_then(|l| l.strip_suffix("-----")) {
+            if let Some((open, b)) = block.take_if(|(open, _)| *open == label)
+                && let Some(der) = base64(&b)
+            {
+                if open == "CERTIFICATE" {
+                    if let Ok(cert) = Certificate::parse(&der) {
+                        out.push(cert);
+                    }
+                } else if let Ok(certs) = crate::cms::certificate_bundle(&der) {
+                    out.extend(certs);
+                }
+            }
+        } else if let Some((_, b)) = block.as_mut() {
+            b.push_str(line);
+        }
+    }
+    out
+}
+
+/// Trusted CA and root certificates installed in the operating system's trust store (and local
+/// certificate directories such as `/usr/local/share/ca-certificates` on Linux).
+pub fn os_trusted_certificates() -> Vec<Certificate> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |cert: Certificate| {
+        if seen.insert(cert.raw.clone()) {
+            out.push(cert);
+        }
+    };
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for dir in [
+            "/usr/local/share/ca-certificates",
+            "/etc/ca-certificates/trust-source/anchors",
+            "/etc/pki/ca-trust/source/anchors",
+            "/usr/share/pki/ca-trust-source/anchors",
+        ] {
+            collect_ca_dir(std::path::Path::new(dir), 0, &mut add);
+        }
+        // System CA bundle (first one found).
+        for bundle in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"] {
+            let path = std::path::Path::new(bundle);
+            if let Some(bytes) = read_bounded_file(path) {
+                for cert in load_certificates_tolerant(&bytes) {
+                    add(cert);
+                }
+                break;
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(bytes) = read_bounded_file(std::path::Path::new("/etc/ssl/cert.pem")) {
+            for cert in load_certificates_tolerant(&bytes) {
+                add(cert);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use rustls_cng::store::{CertStore, CertStoreType};
+        for kind in [CertStoreType::CurrentUser, CertStoreType::LocalMachine] {
+            for name in ["Root", "CA"] {
+                let Ok(store) = CertStore::open(kind, name) else { continue };
+                let Ok(contexts) = store.find_all() else { continue };
+                for ctx in contexts {
+                    if let Ok(der) = ctx.as_der()
+                        && let Ok(cert) = Certificate::parse(&der)
+                    {
+                        add(cert);
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(unix)]
+fn read_bounded_file(path: &std::path::Path) -> Option<Vec<u8>> {
+    const MAX_BUNDLE_BYTES: u64 = 8 * 1024 * 1024;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BUNDLE_BYTES {
+        return None;
+    }
+    std::fs::read(path).ok()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn collect_ca_dir(dir: &std::path::Path, depth: u8, add: &mut impl FnMut(Certificate)) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut paths: Vec<std::path::PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    paths.sort();
+    for path in paths {
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if meta.is_dir() {
+            collect_ca_dir(&path, depth.saturating_add(1), add);
+        } else if meta.is_file() {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if matches!(ext.as_str(), "crt" | "pem" | "cer" | "der")
+                && let Some(bytes) = read_bounded_file(&path)
+            {
+                for cert in load_certificates_tolerant(&bytes) {
+                    add(cert);
+                }
+            }
+        }
+    }
+}
+
 /// The certificate as PEM text (Export certificate).
 pub fn to_pem(cert: &Certificate) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -759,6 +896,25 @@ mod xfa_ext_tests {
                 assert!(ext.ocsp_urls.is_empty() && ext.crl_urls.is_empty() && !ext.is_ca);
             }
         }
+    }
+
+    #[test]
+    fn tolerant_certificate_loader_skips_malformed_blocks_and_reads_json_pem_strings() {
+        let key = PrivateKey::generate_p256().unwrap();
+        let cert = Certificate::self_signed(&Name::build("Test Root CA", "", "Example", "", "IT"), &key, Time::from_unix(0), 5, &[1]).unwrap();
+        let pem = to_pem(&cert);
+        let bundle = format!("-----BEGIN CERTIFICATE-----\nNOT_VALID_DER==\n-----END CERTIFICATE-----\n{pem}");
+        let parsed = load_certificates_tolerant(bundle.as_bytes());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].raw, cert.raw);
+
+        let json_vault = format!("[{{\"pem_string\": \"{}\"}}]", pem.replace('\n', "\\n"));
+        let from_json = load_certificates_tolerant(json_vault.as_bytes());
+        assert_eq!(from_json.len(), 1);
+        assert_eq!(from_json[0].raw, cert.raw);
+
+        let os_certs = os_trusted_certificates();
+        assert!(!os_certs.is_empty() || cfg!(target_arch = "wasm32"));
     }
 }
 
