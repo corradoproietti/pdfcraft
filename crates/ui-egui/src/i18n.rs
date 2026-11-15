@@ -540,7 +540,7 @@ pub fn current() -> Lang {
 
 /// Does `lang` have a catalog entry for this plain string? (English never does: it is the source.)
 pub fn has(lang: Lang, s: &str) -> bool {
-    lang.i18n().get(lang.lang, "", s).is_some()
+    lang.i18n().get(lang.lang, "", s).is_some() || (lang.catalogs.is_none() && lang.code() == "it" && italian_fallback(s).is_some())
 }
 
 /// Translate an English UI string into the current language ([`tr`] with [`current`]).
@@ -557,7 +557,40 @@ pub fn key_name(s: &str) -> &str {
 
 /// Translate an English UI string; unknown strings come back unchanged.
 pub fn tr(lang: Lang, s: &str) -> &str {
+    if lang.catalogs.is_none()
+        && lang.code() == "it"
+        && let Some(t) = italian_fallback(s)
+    {
+        return t;
+    }
     lang.i18n().t(lang.lang, s)
+}
+
+/// Local Italian translations for PKCS #11 smart card and PAdES/CAdES/Detached signing UI strings
+/// not yet present in craft-i18n.
+fn italian_fallback(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "Card PIN" => "PIN Carta",
+        "Signature PIN" => "PIN Firma",
+        "Enter the Signature PIN." => "Inserisci il PIN Firma.",
+        "Smart card / token  ·  " => "Smart card / token  ·  ",
+        "PKCS #11 module" => "Modulo PKCS #11",
+        "The PKCS #11 module couldn't be read: {e}" => "Impossibile leggere il modulo PKCS #11: {e}",
+        "No signing certificate was found on the smart card or token (is it inserted?)." => {
+            "Nessun certificato di firma trovato sulla smart card o sul token (è inserito?)."
+        }
+        "Digitally sign (invisible signature)" => "Firma digitalmente (firma invisibile)",
+        "Signature format" => "Formato firma",
+        "PAdES — Native PDF signature (.pdf)" => "PAdES — Firma PDF nativa (.pdf)",
+        "CAdES / P7M — Cryptographic envelope (.p7m)" => "CAdES / P7M — Busta crittografica (.p7m)",
+        "Detached — Standalone signature (.sig)" => "Detached — Firma staccata (.sig)",
+        "Apply visible graphic stamp on PDF (PAdES)" => "Apponi timbro grafico visibile sul PDF (PAdES)",
+        "Saves a CAdES-BES (.p7m) cryptographic envelope containing the PDF document and the signer's certificate." => {
+            "Salva una busta crittografica CAdES-BES (.p7m) contenente il documento PDF e il certificato del firmatario."
+        }
+        "Saves a detached binary signature (.sig) for the PDF document." => "Salva una firma binaria staccata (.sig) per il documento PDF.",
+        _ => return None,
+    })
 }
 
 /// How the layers below say their own sentences in the current language.

@@ -49,7 +49,7 @@ pub mod marks {
 }
 pub use content_ui::TextDraft;
 pub use create_ui::Clip;
-pub use sign_ui::{DigitalIdEntry, SignDraft, SignGraphic, SignStep};
+pub use sign_ui::{DigitalIdEntry, SignDraft, SignGraphic, SignStep, SignatureFormat};
 mod dialogs;
 pub use edit_text_ui::{CropMode, ImageSelection};
 mod editing;
@@ -616,8 +616,12 @@ pub struct PdfCraftApp {
     pub(crate) tags_state: tags_ui::State,
     /// Rules skipped by hand, for the document they were skipped in.
     pub a11y_skipped: std::collections::HashSet<(DocId, pdfcraft_engine::a11y::Rule)>,
-    /// List the OS key store's signing identities among the digital IDs (the desktop app).
+    /// List the OS key store's and PKCS #11 smart card / token signing identities among the digital IDs (the desktop app).
     pub os_key_store_ids: bool,
+    /// Trusted CA certificates loaded from the OS trust store when `os_key_store_ids` is enabled.
+    pub(crate) os_trusted: Vec<pdfcraft_engine::sign::Certificate>,
+    /// Additional PKCS #11 module libraries (`.so`, `.dylib`, `.dll`) configured by the user.
+    pub pkcs11_modules: Vec<String>,
     pub cert_viewer: Option<sign_ui::CertViewer>,
     /// The last space audit, written by its job and read by the dialog.
     pub space_audit: std::sync::Arc<std::sync::RwLock<Vec<pdfcraft_engine::optimize::SpaceUse>>>,

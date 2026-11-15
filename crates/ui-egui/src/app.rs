@@ -449,6 +449,8 @@ impl PdfCraftApp {
             tags_state: Default::default(),
             a11y_skipped: Default::default(),
             os_key_store_ids: false,
+            os_trusted: Vec::new(),
+            pkcs11_modules: Vec::new(),
             cert_viewer: None,
             space_audit: Default::default(),
             space_audit_of: None,

@@ -130,7 +130,14 @@ impl PdfCraftApp {
 
     /// The user's persistent state as the typed settings the store writes. Local only.
     pub fn settings_snapshot(&self) -> PdfCraftSettings {
-        let trusted: Vec<String> = self.session.trusted_certificates().iter().map(pdfcraft_engine::sign::x509::to_pem).collect();
+        // System trust store certificates are read from the OS each time, like OS digital IDs below.
+        let trusted: Vec<String> = self
+            .session
+            .trusted_certificates()
+            .iter()
+            .filter(|c| !self.os_trusted.iter().any(|os| os.raw == c.raw))
+            .map(pdfcraft_engine::sign::x509::to_pem)
+            .collect();
         let d = &self.print_draft;
         let size = d.paper_size();
         let layout = settings::Layout {
@@ -236,10 +243,15 @@ impl PdfCraftApp {
                 slots
             }),
             sign_graphic: Some(self.sign_graphic.clone()),
-            // macOS Keychain and Windows store identities are read from their OS key stores each time.
+            // macOS Keychain, Windows store and PKCS #11 token identities are read from their stores/tokens each time.
             digital_ids: Some(
-                self.digital_ids.iter().filter(|e| !e.path.starts_with("keychain:") && !e.path.starts_with("windows:")).cloned().collect(),
+                self.digital_ids
+                    .iter()
+                    .filter(|e| !e.path.starts_with("keychain:") && !e.path.starts_with("windows:") && !e.path.starts_with("pkcs11:"))
+                    .cloned()
+                    .collect(),
             ),
+            pkcs11_modules: Some(self.pkcs11_modules.clone()),
             trusted: Some(trusted),
             custom_stamps: json_text(&stamps_ui::encode(&self.custom_stamps)),
             actions: json_text(&actions_ui::encode(&self.custom_actions)),
@@ -628,7 +640,14 @@ impl PdfCraftApp {
         // An unreadable choice (a damaged image) falls back to the name.
         self.sign_graphic = s.sign_graphic.clone().unwrap_or_default();
         if let Some(ids) = &s.digital_ids {
-            self.digital_ids = ids.clone();
+            self.digital_ids = ids
+                .iter()
+                .filter(|e| !e.path.starts_with("keychain:") && !e.path.starts_with("windows:") && !e.path.starts_with("pkcs11:"))
+                .cloned()
+                .collect();
+        }
+        if let Some(modules) = &s.pkcs11_modules {
+            self.pkcs11_modules = modules.iter().filter(|m| !m.trim().is_empty()).cloned().collect();
         }
         if let Some(stamps) = parsed(&s.custom_stamps) {
             self.custom_stamps = stamps_ui::decode(&stamps);

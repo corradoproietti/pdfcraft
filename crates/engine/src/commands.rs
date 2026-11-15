@@ -371,6 +371,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     c("form.add.date", "Add a date field", None, None, Modification, "clock-3"),
     c("form.add.signature", "Add a digital signature field", None, None, Modification, "signature"),
     c("sign.digital", "Digitally sign", None, None, Document, "signature"),
+    c("sign.digital_invisible", "Digitally sign (invisible signature)", None, None, Document, "signature"),
     c("sign.certify", "Certify (visible signature)", None, None, Document, "badge-check"),
     c("sign.certify_invisible", "Certify (invisible signature)", None, None, Document, "badge-check"),
     c("sign.validate", "Validate all signatures", None, None, Document, "badge-check"),

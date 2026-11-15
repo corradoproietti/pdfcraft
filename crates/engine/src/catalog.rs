@@ -390,6 +390,7 @@ pub static TOOL_GROUPS: &[ToolGroup] = &[
             title: "Certificates",
             items: &[
                 item("Digitally sign", "signature", "sign.digital", Ready),
+                item("Digitally sign (invisible signature)", "signature", "sign.digital_invisible", Ready),
                 item("Timestamp", "clock-3", "sign.timestamp", Planned("M9")),
                 item("Validate all signatures", "badge-check", "sign.validate", Ready),
                 item("Certify (visible signature)", "badge-check", "sign.certify", Ready),

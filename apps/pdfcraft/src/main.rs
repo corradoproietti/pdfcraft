@@ -687,7 +687,9 @@ fn app_creator<'a>(
         app.set_startup_update_check(!is_nightly());
         app.printer_source = Some(pdfcraft_ui_egui::system_printers());
         app.two_sided_source = Some(pdfcraft_ui_egui::system_two_sided());
-        app.os_key_store_ids = cfg!(any(target_os = "macos", target_os = "windows"));
+        app.os_key_store_ids = true;
+        let user_trusted = app.session.trusted_certificates().to_vec();
+        app.apply_trusted_certificates(user_trusted);
         // The native menu bar. Its Quit (⌘Q) closes the window rather than ending the process as
         // winit's does (#1136), so the close path asks about unsaved changes, as for the close
         // button.

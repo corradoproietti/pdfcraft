@@ -24,7 +24,8 @@ use craft::ui::style::DataColor;
 use craft::ui::text::TextField;
 
 use super::{
-    Appearance, AppearanceLabels, DigitalIdEntry, KEY_ALGORITHMS, NewIdDraft, PdfCraftApp, SignDraft, SignGraphic, SignStep, StatusCaptions, sign,
+    Appearance, AppearanceLabels, DigitalIdEntry, KEY_ALGORITHMS, NewIdDraft, PdfCraftApp, SignDraft, SignGraphic, SignStep, SignatureFormat,
+    StatusCaptions, sign,
 };
 use crate::FilePurpose;
 
@@ -144,9 +145,11 @@ fn extra_buttons(d: &SignDraft, ids: &[DigitalIdEntry]) -> Vec<FooterButton> {
     }
 }
 
-/// The selected list entry when it is a file the app may take off the list (the OS key stores' IDs stay).
+/// The selected list entry when it is a file the app may take off the list (the OS key stores' and hardware tokens' IDs stay).
 fn removable(d: &SignDraft, ids: &[DigitalIdEntry]) -> Option<usize> {
-    d.selected.filter(|&i| ids.get(i).is_some_and(|e| !e.path.starts_with("keychain:") && !e.path.starts_with("windows:")))
+    d.selected.filter(|&i| {
+        ids.get(i).is_some_and(|e| !e.path.starts_with("keychain:") && !e.path.starts_with("windows:") && !e.path.starts_with("pkcs11:"))
+    })
 }
 
 /// Carries out the footer button picked this pass and what the body asked.
@@ -156,7 +159,9 @@ fn run(ctx: &egui::Context, app: &mut PdfCraftApp, step: SignStep, picked: Optio
     }
     if asked.browse {
         app.pick_first(
-            PickRequest::open(FilePurpose::DigitalId.key()).filter(tl!("Digital ID"), &["p12", "pfx"]),
+            PickRequest::open(FilePurpose::DigitalId.key())
+                .filter(tl!("Digital ID"), &["p12", "pfx"])
+                .filter(tl!("PKCS #11 module"), &["so", "dylib", "dll"]),
             None,
             |app: &mut PdfCraftApp, _: &egui::Context, path: std::path::PathBuf| {
                 // The answer belongs to the dialog that asked: none open now, nothing to fill.
@@ -189,6 +194,12 @@ fn run(ctx: &egui::Context, app: &mut PdfCraftApp, step: SignStep, picked: Optio
             let Some(d) = app.sign_draft.as_mut() else { return };
             match result {
                 Ok(i) => {
+                    if !d.new_id.create && !d.new_id.file_password.is_empty() {
+                        d.password = d.new_id.file_password.clone();
+                    }
+                    if !d.new_id.create && !d.new_id.signature_pin.is_empty() {
+                        d.signature_pin = d.new_id.signature_pin.clone();
+                    }
                     d.selected = Some(i);
                     d.step = SignStep::Choose;
                     d.error = None;
@@ -204,6 +215,7 @@ fn run(ctx: &egui::Context, app: &mut PdfCraftApp, step: SignStep, picked: Optio
         }
         (SignStep::SignAs, Some(n)) if n == FIRST_EXTRA => {
             zeroize::Zeroize::zeroize(&mut d.password);
+            zeroize::Zeroize::zeroize(&mut d.signature_pin);
             d.step = SignStep::Choose;
             d.error = None;
         }
@@ -235,6 +247,8 @@ fn details(e: &DigitalIdEntry) -> String {
         tl!("Keychain  ·  ").to_string()
     } else if e.path.starts_with("windows:") {
         tl!("Windows store  ·  ").to_string()
+    } else if e.path.starts_with("pkcs11:") {
+        tl!("Smart card / token  ·  ").to_string()
     } else {
         String::new()
     };
@@ -336,15 +350,34 @@ fn configure(ui: &mut egui::Ui, d: &mut SignDraft, asked: &mut Asked) {
         }
         caption(tl!("Valid for 5 years, for digital signatures. Self-signed IDs are usually not trusted by others.")).show(ui);
     } else {
+        let is_pkcs11 = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                super::is_pkcs11_module_path(&n.file)
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                false
+            }
+        };
         Field::new(tl!("File (.p12, .pfx)")).show(ui, |ui, _| {
             TextField::new(tl!("File (.p12, .pfx)"), Bind::bound(&mut n.file)).show(ui);
             if Button::new(tl!("Browse…")).show(ui).clicked() {
                 asked.browse = true;
             }
         });
-        Field::new(tl!("Password")).show(ui, |ui, _| {
-            TextField::new(tl!("Password"), Bind::bound(&mut n.file_password)).masked().show(ui);
-        });
+        if is_pkcs11 {
+            Field::new(tl!("Card PIN")).show(ui, |ui, _| {
+                TextField::new(tl!("Card PIN"), Bind::bound(&mut n.file_password)).placeholder(tl!("Optional")).masked().show(ui);
+            });
+            Field::new(tl!("Signature PIN")).show(ui, |ui, _| {
+                TextField::new(tl!("Signature PIN"), Bind::bound(&mut n.signature_pin)).masked().show(ui);
+            });
+        } else {
+            Field::new(tl!("Password")).show(ui, |ui, _| {
+                TextField::new(tl!("Password"), Bind::bound(&mut n.file_password)).masked().show(ui);
+            });
+        }
     }
     error(ui, &d.error);
 }
@@ -469,48 +502,76 @@ fn sign_as(
         return;
     };
     let in_os_key_store = entry.path.starts_with("keychain:") || entry.path.starts_with("windows:");
-    if d.rect.is_some() || d.field.is_some() {
-        let graphic = graphic_of(saved, &d.graphic);
-        let (labels, in_english) = appearance_labels(crate::i18n::current());
-        let lines = detail_lines(&d.appearance, &labels, &entry.name, &d.reason, &d.location, date);
-        preview(ui, &entry.name, &d.appearance, &lines, graphic);
-        if in_english && d.appearance.labels {
-            caption(english_note).show(ui);
-        }
-        let a = &mut d.appearance;
-        for (label, value) in [
-            (tl!("Name"), &mut a.name),
-            (tl!("Date"), &mut a.date),
-            (tl!("Reason"), &mut a.reason),
-            (tl!("Location"), &mut a.location),
-            (tl!("Distinguished name"), &mut a.distinguished_name),
-            (tl!("Labels"), &mut a.labels),
-        ] {
-            Checkbox::new(Bind::bound(value)).label(label).show(ui);
-        }
-        // Acrobat: Configure Signature Appearance, Text, Draw or Image.
-        let mut choice = match d.graphic {
-            SignGraphic::Name => 0u8,
-            SignGraphic::FillSign => 1,
-            SignGraphic::Image(_) => 2,
-        };
-        RadioGroup::new(tl!("Graphic"), Bind::bound(&mut choice)).show(ui, |ui, _| {
-            Radio::new(0u8).label(tl!("Signer's name")).show(ui);
-            Radio::new(1u8).label(tl!("Fill & Sign signature")).enabled(saved.is_some()).show(ui);
-            Radio::new(2u8).label(tl!("Image")).enabled(d.image.is_some()).show(ui);
-        });
-        d.graphic = match (choice, &d.image, &d.graphic) {
-            (0, _, _) => SignGraphic::Name,
-            (1, _, _) if saved.is_some() => SignGraphic::FillSign,
-            (2, _, SignGraphic::Image(current)) => SignGraphic::Image(current.clone()),
-            (2, Some(image), _) => SignGraphic::Image(image.clone()),
-            (_, _, current) => current.clone(),
-        };
-        if Button::new(tl!("Choose image…")).show(ui).clicked() {
-            asked.image = true;
+    if d.format == SignatureFormat::Pades {
+        if d.rect.is_some() || d.field.is_some() {
+            let graphic = graphic_of(saved, &d.graphic);
+            let (labels, in_english) = appearance_labels(crate::i18n::current());
+            let lines = detail_lines(&d.appearance, &labels, &entry.name, &d.reason, &d.location, date);
+            preview(ui, &entry.name, &d.appearance, &lines, graphic);
+            if in_english && d.appearance.labels {
+                caption(english_note).show(ui);
+            }
+            let a = &mut d.appearance;
+            for (label, value) in [
+                (tl!("Name"), &mut a.name),
+                (tl!("Date"), &mut a.date),
+                (tl!("Reason"), &mut a.reason),
+                (tl!("Location"), &mut a.location),
+                (tl!("Distinguished name"), &mut a.distinguished_name),
+                (tl!("Labels"), &mut a.labels),
+            ] {
+                Checkbox::new(Bind::bound(value)).label(label).show(ui);
+            }
+            // Acrobat: Configure Signature Appearance, Text, Draw or Image.
+            let mut choice = match d.graphic {
+                SignGraphic::Name => 0u8,
+                SignGraphic::FillSign => 1,
+                SignGraphic::Image(_) => 2,
+            };
+            RadioGroup::new(tl!("Graphic"), Bind::bound(&mut choice)).show(ui, |ui, _| {
+                Radio::new(0u8).label(tl!("Signer's name")).show(ui);
+                Radio::new(1u8).label(tl!("Fill & Sign signature")).enabled(saved.is_some()).show(ui);
+                Radio::new(2u8).label(tl!("Image")).enabled(d.image.is_some()).show(ui);
+            });
+            d.graphic = match (choice, &d.image, &d.graphic) {
+                (0, _, _) => SignGraphic::Name,
+                (1, _, _) if saved.is_some() => SignGraphic::FillSign,
+                (2, _, SignGraphic::Image(current)) => SignGraphic::Image(current.clone()),
+                (2, Some(image), _) => SignGraphic::Image(image.clone()),
+                (_, _, current) => current.clone(),
+            };
+            if Button::new(tl!("Choose image…")).show(ui).clicked() {
+                asked.image = true;
+            }
+        } else {
+            caption(tl!("The signature will be invisible.")).show(ui);
         }
     } else {
-        caption(tl!("The signature will be invisible.")).show(ui);
+        let desc = match d.format {
+            SignatureFormat::CadesP7m => {
+                tl!("Saves a CAdES-BES (.p7m) cryptographic envelope containing the PDF document and the signer's certificate.")
+            }
+            SignatureFormat::DetachedSig => tl!("Saves a detached binary signature (.sig) for the PDF document."),
+            SignatureFormat::Pades => "",
+        };
+        caption(desc).show(ui);
+    }
+    if d.certify.is_none() && d.field.is_none() {
+        let entries = [
+            Entry::new(SignatureFormat::Pades, tl!("PAdES — Native PDF signature (.pdf)")),
+            Entry::new(SignatureFormat::CadesP7m, tl!("CAdES / P7M — Cryptographic envelope (.p7m)")),
+            Entry::new(SignatureFormat::DetachedSig, tl!("Detached — Standalone signature (.sig)")),
+        ];
+        Field::new(tl!("Signature format")).show(ui, |ui, _| {
+            Select::new(tl!("Signature format"), Bind::bound(&mut d.format), &entries).show(ui);
+        });
+        if d.format == SignatureFormat::Pades {
+            let mut visible_stamp = d.rect.is_some();
+            Checkbox::new(Bind::bound(&mut visible_stamp)).label(tl!("Apply visible graphic stamp on PDF (PAdES)")).show(ui);
+            if visible_stamp != d.rect.is_some() {
+                d.rect = if visible_stamp { Some([36.0, 36.0, 236.0, 96.0]) } else { None };
+            }
+        }
     }
     if let Some(current) = d.certify {
         let label = |p: u8| match p {
@@ -525,10 +586,12 @@ fn sign_as(
         });
         d.certify = Some(permitted);
     }
-    for (label, value) in [(tl!("Reason"), &mut d.reason), (tl!("Location"), &mut d.location)] {
-        Field::new(label).show(ui, |ui, _| {
-            TextField::new(label, Bind::bound(&mut *value)).placeholder(tl!("Optional")).show(ui);
-        });
+    if d.format == SignatureFormat::Pades {
+        for (label, value) in [(tl!("Reason"), &mut d.reason), (tl!("Location"), &mut d.location)] {
+            Field::new(label).show(ui, |ui, _| {
+                TextField::new(label, Bind::bound(&mut *value)).placeholder(tl!("Optional")).show(ui);
+            });
+        }
     }
     if in_os_key_store {
         let note = if entry.path.starts_with("windows:") {
@@ -537,6 +600,19 @@ fn sign_as(
             tl!("The key is in the macOS Keychain, which may ask to allow PdfCraft to use it.")
         };
         Notice::new(Tone::Info, note).show(ui);
+    } else if entry.path.starts_with("pkcs11:") {
+        Field::new(tl!("Card PIN")).show(ui, |ui, _| {
+            let out = TextField::new(tl!("Card PIN"), Bind::bound(&mut d.password)).placeholder(tl!("Optional")).masked().submits().show(ui);
+            if out.submitted {
+                asked.submit = true;
+            }
+        });
+        Field::new(tl!("Signature PIN")).show(ui, |ui, _| {
+            let out = TextField::new(tl!("Signature PIN"), Bind::bound(&mut d.signature_pin)).masked().submits().show(ui);
+            if out.submitted {
+                asked.submit = true;
+            }
+        });
     } else {
         Field::new(tl!("Digital ID password")).show(ui, |ui, _| {
             // PLAN: `submits()` is assumed to make Enter report `EditResponse::submitted`.

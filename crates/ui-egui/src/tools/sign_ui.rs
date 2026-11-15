@@ -66,9 +66,10 @@ pub struct NewIdDraft {
     pub key: usize,
     pub password: String,
     pub confirm: String,
-    /// Use a Digital ID from a file: its path and password.
+    /// Use a Digital ID from a file: its path and password (or Card PIN / Signature PIN for a PKCS #11 module).
     pub file: String,
     pub file_password: String,
+    pub signature_pin: String,
 }
 
 impl Default for NewIdDraft {
@@ -85,6 +86,7 @@ impl Default for NewIdDraft {
             confirm: String::new(),
             file: String::new(),
             file_password: String::new(),
+            signature_pin: String::new(),
         }
     }
 }
@@ -95,7 +97,20 @@ impl Drop for NewIdDraft {
         self.password.zeroize();
         self.confirm.zeroize();
         self.file_password.zeroize();
+        self.signature_pin.zeroize();
     }
+}
+
+/// The cryptographic signature format produced by the Sign dialog.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SignatureFormat {
+    /// Native PDF signature (PAdES-BES, `.pdf`) embedded in the PDF document (visible or invisible).
+    #[default]
+    Pades,
+    /// Cryptographic CMS/PKCS #7 CAdES-BES envelope (`.p7m`) encapsulating the PDF document.
+    CadesP7m,
+    /// Detached binary signature (`.sig`) over the PDF document bytes.
+    DetachedSig,
 }
 
 /// What a visible signature shows on its left (Acrobat: Configure Signature Appearance ▸ Text,
@@ -121,9 +136,13 @@ pub struct SignDraft {
     pub field: Option<String>,
     /// Certify (DocMDP) with these permissions: 1 none, 2 form fill and signing, 3 also comments.
     pub certify: Option<u8>,
+    /// Output signature format (`PAdES` `.pdf`, `CAdES` `.p7m`, or `Detached` `.sig`).
+    pub format: SignatureFormat,
     pub step: SignStep,
     pub selected: Option<usize>,
     pub password: String,
+    /// Optional second PIN (`Signature PIN` / `PIN Firma`) for PKCS #11 smart cards and tokens.
+    pub signature_pin: String,
     pub reason: String,
     pub location: String,
     pub appearance: Appearance,
@@ -145,9 +164,11 @@ impl SignDraft {
             rect,
             field,
             certify,
+            format: SignatureFormat::Pades,
             step: if ids.is_empty() { SignStep::Configure } else { SignStep::Choose },
             selected: ids.iter().position(|e| e.unusable.is_none()),
             password: String::new(),
+            signature_pin: String::new(),
             reason: String::new(),
             location: String::new(),
             appearance: Appearance::default(),
@@ -164,6 +185,7 @@ impl Drop for SignDraft {
     fn drop(&mut self) {
         use zeroize::Zeroize as _;
         self.password.zeroize();
+        self.signature_pin.zeroize();
     }
 }
 
@@ -239,6 +261,34 @@ fn windows_id(reference: &str) -> Result<DigitalId, String> {
     Err(format!("{reference}: Windows certificate store identities are only available on Windows"))
 }
 
+/// A PKCS #11 smart card or token identity by its `pkcs11:` reference.
+fn pkcs11_id(reference: &str, card_pin: &str, signature_pin: &str, modules: &[PathBuf]) -> Result<DigitalId, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if signature_pin.trim().is_empty() {
+            return Err("Enter the Signature PIN.".to_string());
+        }
+        let card_opt = (!card_pin.trim().is_empty()).then_some(card_pin.trim());
+        let sig_opt = Some(signature_pin.trim());
+        sign::pkcs11::find_with_pins(reference, card_opt, sig_opt, modules).map_err(|e| match e {
+            sign::SignError::WrongPassword => "The password is incorrect.".to_string(),
+            e => e.to_string(),
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (card_pin, signature_pin, modules);
+        Err(format!("{reference}: PKCS #11 smart cards and tokens are only available in the desktop app"))
+    }
+}
+
+/// Whether `path` names a PKCS #11 module shared library (`.so`, `.dylib`, `.dll`).
+#[cfg(not(target_arch = "wasm32"))]
+fn is_pkcs11_module_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    lower.ends_with(".so") || lower.ends_with(".dylib") || lower.ends_with(".dll") || lower.contains(".so.")
+}
+
 pub fn entry_for(path: &str, c: &Certificate) -> DigitalIdEntry {
     DigitalIdEntry {
         path: path.to_string(),
@@ -255,6 +305,19 @@ pub fn entry_for(path: &str, c: &Certificate) -> DigitalIdEntry {
 fn entry_unusable(u: &sign::windows::Unusable) -> DigitalIdEntry {
     DigitalIdEntry {
         path: format!("windows:{}", u.fingerprint.split(' ').collect::<String>().to_ascii_lowercase()),
+        name: u.subject.clone(),
+        issuer: String::new(),
+        email: String::new(),
+        expires: String::new(),
+        unusable: Some(u.reason.clone()),
+    }
+}
+
+/// A greyed entry for a PKCS #11 token certificate that can't sign, with the reason.
+#[cfg(not(target_arch = "wasm32"))]
+fn entry_pkcs11_unusable(u: &sign::pkcs11::Unusable) -> DigitalIdEntry {
+    DigitalIdEntry {
+        path: format!("pkcs11:{}", u.fingerprint.split(' ').collect::<String>().to_ascii_lowercase()),
         name: u.subject.clone(),
         issuer: String::new(),
         email: String::new(),
@@ -333,9 +396,9 @@ impl PdfCraftApp {
         }
     }
 
-    /// List OS key store signing identities (after the file-based IDs).
+    /// List OS key store and PKCS #11 smart card / token signing identities (after the file-based IDs).
     fn refresh_os_key_store_ids(&mut self) {
-        self.digital_ids.retain(|e| !e.path.starts_with("keychain:") && !e.path.starts_with("windows:"));
+        self.digital_ids.retain(|e| !e.path.starts_with("keychain:") && !e.path.starts_with("windows:") && !e.path.starts_with("pkcs11:"));
         #[cfg(target_os = "macos")]
         if self.os_key_store_ids {
             match sign::keychain::identities(None) {
@@ -368,6 +431,43 @@ impl PdfCraftApp {
                 Err(e) => self.notify_fmt("The Windows store's digital IDs couldn't be listed: {e}", &[("e", &e.to_string())]),
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.os_key_store_ids || !self.pkcs11_modules.is_empty() {
+            let mut modules: Vec<(PathBuf, bool)> = self.pkcs11_modules.iter().map(|m| (PathBuf::from(m), true)).collect();
+            if self.os_key_store_ids {
+                for m in sign::pkcs11::default_modules() {
+                    if !modules.iter().any(|(existing, _)| *existing == m) {
+                        modules.push((m, false));
+                    }
+                }
+            }
+            for (module, explicit) in modules {
+                match sign::pkcs11::list_module(&module) {
+                    Ok(listing) => {
+                        for id in &listing.ids {
+                            let r = sign::pkcs11::reference(&id.certificate);
+                            if !self.digital_ids.iter().any(|e| e.path == r) {
+                                self.digital_ids.push(entry_for(&r, &id.certificate));
+                            }
+                        }
+                        for u in listing.unusable.iter().filter(|u| !u.no_private_key) {
+                            let entry = entry_pkcs11_unusable(u);
+                            if !self.digital_ids.iter().any(|e| e.path == entry.path) {
+                                self.digital_ids.push(entry);
+                            }
+                        }
+                    }
+                    Err(e) if explicit => {
+                        self.notify_fmt("The PKCS #11 module couldn't be read: {e}", &[("e", &e.to_string())]);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    fn pkcs11_module_paths(&self) -> Vec<PathBuf> {
+        self.pkcs11_modules.iter().map(PathBuf::from).collect()
     }
 
     /// Add a digital ID file to the list (or select it if it's there).
@@ -384,7 +484,11 @@ impl PdfCraftApp {
     /// disk. Keychain and Windows store IDs belong to the OS and are listed again on every
     /// signing, so they can't be removed here. The open dialog's selection follows the list.
     pub fn remove_digital_id(&mut self, index: usize) -> bool {
-        if self.digital_ids.get(index).is_none_or(|e| e.path.starts_with("keychain:") || e.path.starts_with("windows:")) {
+        if self
+            .digital_ids
+            .get(index)
+            .is_none_or(|e| e.path.starts_with("keychain:") || e.path.starts_with("windows:") || e.path.starts_with("pkcs11:"))
+        {
             return false;
         }
         self.digital_ids.remove(index);
@@ -445,18 +549,42 @@ impl PdfCraftApp {
         Ok(self.add_digital_id(&path.to_string_lossy(), &cert))
     }
 
-    /// Configure New Digital ID ▸ Use a Digital ID from a file.
+    /// Configure New Digital ID ▸ Use a Digital ID from a file (or a PKCS #11 module library).
     fn import_digital_id(&mut self) -> Result<usize, String> {
-        let (file, cert) = {
-            let Some(d) = self.sign_draft.as_ref().map(|d| &d.new_id) else { return Err("nothing to import".into()) };
-            let bytes = std::fs::read(&d.file).map_err(|e| format!("{}: {e}", d.file))?;
-            let id = sign::pkcs12::open(&bytes, &d.file_password).map_err(|e| match e {
-                sign::SignError::WrongPassword => "The password is incorrect.".to_string(),
-                e => e.to_string(),
-            })?;
-            (d.file.clone(), id.certificate)
-        };
-        Ok(self.add_digital_id(&file, &cert))
+        let Some(d) = self.sign_draft.as_ref().map(|d| d.new_id.clone()) else { return Err("nothing to import".into()) };
+        #[cfg(not(target_arch = "wasm32"))]
+        if is_pkcs11_module_path(&d.file) {
+            return self.import_pkcs11_module(&d.file, &d.file_password);
+        }
+        let bytes = std::fs::read(&d.file).map_err(|e| format!("{}: {e}", d.file))?;
+        let id = sign::pkcs12::open(&bytes, &d.file_password).map_err(|e| match e {
+            sign::SignError::WrongPassword => "The password is incorrect.".to_string(),
+            e => e.to_string(),
+        })?;
+        Ok(self.add_digital_id(&d.file, &id.certificate))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn import_pkcs11_module(&mut self, path: &str, card_pin: &str) -> Result<usize, String> {
+        let pin_opt = (!card_pin.is_empty()).then_some(card_pin);
+        let listing = sign::pkcs11::list_module_with_pin(std::path::Path::new(path), pin_opt).map_err(|e| e.to_string())?;
+        if !self.pkcs11_modules.iter().any(|m| m == path) {
+            self.pkcs11_modules.push(path.to_string());
+        }
+        self.refresh_os_key_store_ids();
+        if let Some(first) = listing.ids.first() {
+            let r = sign::pkcs11::reference(&first.certificate);
+            if !self.digital_ids.iter().any(|e| e.path == r) {
+                self.digital_ids.push(entry_for(&r, &first.certificate));
+            }
+            if let Some(i) = self.digital_ids.iter().position(|e| e.path == r) {
+                return Ok(i);
+            }
+        }
+        if let Some(i) = self.digital_ids.iter().position(|e| e.path.starts_with("pkcs11:") && e.unusable.is_none()) {
+            return Ok(i);
+        }
+        Err("No signing certificate was found on the smart card or token (is it inserted?).".into())
     }
 
     /// Sign as …: open the ID, sign, save the signed file (Save As), and show it.
@@ -473,6 +601,8 @@ impl PdfCraftApp {
             keychain_id(&entry.path)?
         } else if entry.path.starts_with("windows:") {
             windows_id(&entry.path)?
+        } else if entry.path.starts_with("pkcs11:") {
+            pkcs11_id(&entry.path, &d.password, &d.signature_pin, &self.pkcs11_module_paths())?
         } else {
             let bytes = std::fs::read(&entry.path).map_err(|e| format!("{}: {e}", entry.path))?;
             sign::pkcs12::open(&bytes, &d.password).map_err(|e| match e {
@@ -481,6 +611,46 @@ impl PdfCraftApp {
             })?
         };
         let some = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
+        let name = self.session.get(doc_id).map(|d| d.name.clone()).unwrap_or_default();
+        let folder = self.session.get(doc_id).and_then(|d| d.path.clone());
+        let stem = name.trim_end_matches(".pdf").trim_end_matches(".PDF").to_string();
+
+        if d.format != SignatureFormat::Pades {
+            let doc_bytes = self.session.get(doc_id).map(|doc| doc.bytes.clone()).ok_or("no document")?;
+            let alg = id.key.preferred_digest();
+            let map_crypto_err = |e: sign::SignError| match e {
+                sign::SignError::WrongPassword => "The password is incorrect.".to_string(),
+                other => other.to_string(),
+            };
+            let signed_bytes = match d.format {
+                SignatureFormat::CadesP7m => {
+                    sign::cms::sign_encapsulated(&id.key, &id.certificate, &id.chain, alg, sign::cms::DATA, &doc_bytes).map_err(map_crypto_err)?
+                }
+                SignatureFormat::DetachedSig => id.key.sign(alg, &doc_bytes).map_err(map_crypto_err)?,
+                SignatureFormat::Pades => Vec::new(),
+            };
+            let (filter_name, ext) = match d.format {
+                SignatureFormat::CadesP7m => ("CAdES / P7M", "p7m"),
+                SignatureFormat::DetachedSig => ("Detached signature", "sig"),
+                SignatureFormat::Pades => ("PDF", "pdf"),
+            };
+            let mut request = PickRequest::save(FilePurpose::SignedCopy.key()).file_name(format!("{stem}.pdf.{ext}")).filter(filter_name, &[ext]);
+            if let Some(parent) = folder.as_deref().and_then(|p| std::path::Path::new(p).parent()) {
+                request = request.default_directory(parent);
+            }
+            let target = self.pick_target(Some(doc_id));
+            self.pick_first(request, target, move |app: &mut Self, _ctx: &egui::Context, path: PathBuf| {
+                if let Err(e) = craft::atomic::atomic_write(&path, &signed_bytes) {
+                    app.notify_fmt("Could not save: {e}", &[("e", &e.to_string())]);
+                    return;
+                }
+                #[cfg(target_os = "macos")]
+                crate::macos_association::repair(&path);
+                app.notify_fmt("Signed and saved to {path}", &[("path", &path.display().to_string())]);
+            });
+            return Ok(());
+        }
+
         // Only a visible signature shows its graphic.
         let graphic = match self.graphic_sig(&d.graphic) {
             Some(saved) if d.rect.is_some() || d.field.is_some() => {
@@ -502,11 +672,17 @@ impl PdfCraftApp {
             graphic,
             ..SignOptions::default()
         };
+        let map_sign_err = |e: pdfcraft_engine::EditError| match e {
+            pdfcraft_engine::EditError::Sign(m) if m.contains("password is incorrect") => "The password is incorrect.".to_string(),
+            other => other.to_string(),
+        };
+        // Sign before opening the Save As dialog so any PIN or hardware token error keeps the
+        // Sign dialog open and displays the error there, and only asks where to save once the
+        // signature succeeds.
+        let initial_bytes = self.session.get(doc_id).map(|doc| doc.bytes.clone());
+        let initial_signed = self.session.sign(doc_id, &id, opts.clone()).map_err(map_sign_err)?;
         // Signing saves, as in Acrobat: choose where (a cancelled save cancels signing). The
         // document is signed once the user has chosen.
-        let name = self.session.get(doc_id).map(|d| d.name.clone()).unwrap_or_default();
-        let folder = self.session.get(doc_id).and_then(|d| d.path.clone());
-        let stem = name.trim_end_matches(".pdf").trim_end_matches(".PDF").to_string();
         let sign_and_save = move |app: &mut Self, ctx: &egui::Context, path: PathBuf| -> Result<(), String> {
             // Sign what was typed while the save panel was open, too (#166); a refused value
             // has said why already.
@@ -517,11 +693,16 @@ impl PdfCraftApp {
             // the step stays pending, and is taken back if signing ends without a signature.
             let field = opts.field.clone();
             let pending = app.presign.take();
-            let signed = match app.session.sign(doc_id, &id, opts) {
-                Ok(s) => s,
-                Err(e) => {
-                    app.presign = pending;
-                    return Err(e.to_string());
+            let unchanged = app.session.get(doc_id).is_some_and(|doc| initial_bytes.as_ref().is_some_and(|b| std::sync::Arc::ptr_eq(&doc.bytes, b)));
+            let signed = if unchanged {
+                initial_signed
+            } else {
+                match app.session.sign(doc_id, &id, opts).map_err(map_sign_err) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        app.presign = pending;
+                        return Err(e);
+                    }
                 }
             };
             if let Err(e) = craft::atomic::atomic_write(&path, signed.as_slice()) {
@@ -617,7 +798,15 @@ impl PdfCraftApp {
     /// verdicts choose what the display copy shows, and the old rasters would
     /// otherwise linger while the badge already follows the new verdict.
     /// Trust alone is not an edit: nothing becomes dirty.
-    pub fn apply_trusted_certificates(&mut self, certs: Vec<Certificate>) {
+    pub fn apply_trusted_certificates(&mut self, mut certs: Vec<Certificate>) {
+        if self.os_key_store_ids && self.os_trusted.is_empty() {
+            self.os_trusted = sign::x509::os_trusted_certificates();
+        }
+        for c in &self.os_trusted {
+            if !certs.iter().any(|x| x.raw == c.raw) {
+                certs.push(c.clone());
+            }
+        }
         self.session.set_trusted_certificates(certs);
         for view in &mut self.views {
             view.invalidate_content();
@@ -1030,17 +1219,19 @@ mod tests {
                 let mut draft = SignDraft::new(0, None, None, None, &app.digital_ids);
                 draft.step = SignStep::SignAs;
                 draft.password = "secret12".into();
+                draft.signature_pin = "pin123".into();
                 app.sign_draft = Some(draft);
                 app
             }
         });
         h.run_steps(2);
 
-        // Stepping back from SignAs to Choose clears the typed digital ID password.
+        // Stepping back from SignAs to Choose clears the typed digital ID password and Signature PIN.
         h.get_by_label("Back").click();
         h.run_steps(2);
         assert_eq!(h.state().sign_draft.as_ref().unwrap().step, SignStep::Choose);
         assert!(h.state().sign_draft.as_ref().unwrap().password.is_empty(), "Back from SignAs must clear password");
+        assert!(h.state().sign_draft.as_ref().unwrap().signature_pin.is_empty(), "Back from SignAs must clear signature_pin");
 
         // Stepping back from Configure to Choose resets the new-ID password fields.
         {
@@ -1049,13 +1240,16 @@ mod tests {
             d.new_id.password = "newsecret12".into();
             d.new_id.confirm = "newsecret12".into();
             d.new_id.file_password = "filesecret12".into();
+            d.new_id.signature_pin = "sigpin12".into();
         }
         h.run_steps(2);
         h.get_by_label("Back").click();
         h.run_steps(2);
         let d = h.state().sign_draft.as_ref().unwrap();
         assert_eq!(d.step, SignStep::Choose);
-        assert!(d.new_id.password.is_empty() && d.new_id.confirm.is_empty() && d.new_id.file_password.is_empty());
+        assert!(
+            d.new_id.password.is_empty() && d.new_id.confirm.is_empty() && d.new_id.file_password.is_empty() && d.new_id.signature_pin.is_empty()
+        );
 
         // Dismissing the modal with Escape clears sign_draft completely.
         h.state_mut().sign_draft.as_mut().unwrap().password = "secret12".into();

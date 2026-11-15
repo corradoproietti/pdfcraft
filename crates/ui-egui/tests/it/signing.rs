@@ -750,7 +750,7 @@ fn the_signature_labels_follow_the_interface_language() {
 fn os_store_identities_are_not_persisted() {
     let mut app = crate::control::new_app();
     app.set_option(&egui::Context::default(), "language", "en").unwrap();
-    for path in ["windows:Store signer", "keychain:Store signer", "file-id.p12"] {
+    for path in ["windows:Store signer", "keychain:Store signer", "pkcs11:Token signer", "file-id.p12"] {
         app.digital_ids.push(pdfcraft_ui_egui::DigitalIdEntry {
             path: path.into(),
             name: "Signer".into(),
@@ -760,17 +760,74 @@ fn os_store_identities_are_not_persisted() {
             unusable: None,
         });
     }
+    app.pkcs11_modules.push("/opt/custom/libpkcs11.so".into());
     let saved = app.settings_snapshot();
     let settings = serde_json::to_value(&saved).unwrap();
     // Digital IDs are kept in the settings' signature table.
     let ids = &settings["signature"]["digital_ids"];
     assert_eq!(ids.as_array().unwrap().len(), 1);
     assert_eq!(ids[0]["path"], "file-id.p12");
+    assert_eq!(settings["signature"]["pkcs11_modules"], serde_json::json!(["/opt/custom/libpkcs11.so"]));
     let mut restored = crate::control::new_app();
     restored.set_option(&egui::Context::default(), "language", "en").unwrap();
     restored.apply_settings(&saved);
     assert_eq!(restored.digital_ids.len(), 1);
     assert_eq!(restored.digital_ids[0].path, "file-id.p12");
+    assert_eq!(restored.pkcs11_modules, vec!["/opt/custom/libpkcs11.so".to_string()]);
+}
+
+#[test]
+fn pkcs11_token_identity_prompts_for_pin_and_reports_token_error() {
+    let mut h = harness(dir());
+    h.start_signing(0, None, None, None);
+    h.state_mut().digital_ids.push(pdfcraft_ui_egui::DigitalIdEntry {
+        path: "pkcs11:No Such Signer".into(),
+        name: "Token signer".into(),
+        issuer: "Token CA".into(),
+        email: String::new(),
+        expires: "2030.01.01".into(),
+        unusable: None,
+    });
+    let draft = h.state_mut().sign_draft.as_mut().unwrap();
+    draft.step = SignStep::Choose;
+    draft.selected = Some(0);
+    h.run_steps(3);
+    assert!(
+        h.output().shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.contains("Smart card / token")))
+            || h.query_all_by_label_contains("Smart card / token").next().is_some(),
+        "the picker row labels a pkcs11: entry as Smart card / token"
+    );
+    h.get_by_label("Remove").click();
+    h.run_steps(2);
+    assert_eq!(h.state().sign_draft.as_ref().unwrap().confirm_remove, None, "hardware token entries are not removable file imports");
+    assert_eq!(h.state().digital_ids.len(), 1);
+    h.get_by_label("Continue").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(egui::accesskit::Role::Dialog, "Sign as \"Token signer\"");
+    assert_eq!(h.query_all_by_label("Digital ID password").count(), 0, "replaced by Card PIN and Signature PIN");
+    assert!(h.query_all_by_label("Card PIN").next().is_some(), "Card PIN field is shown (optional)");
+    assert!(h.query_all_by_label("Signature PIN").next().is_some(), "Signature PIN field is shown (mandatory)");
+
+    // Clicking Sign with Signature PIN empty asks for the mandatory Signature PIN before touching the token.
+    support::outside_menus(&h, "Sign").click();
+    h.run_steps(3);
+    assert!(h.state().sign_draft.is_some());
+    assert_eq!(h.state().sign_draft.as_ref().unwrap().error.as_deref(), Some("Enter the Signature PIN."));
+
+    // Entering the mandatory Signature PIN while leaving Card PIN empty proceeds to the PKCS #11 token.
+    h.state_mut().sign_draft.as_mut().unwrap().signature_pin = "222222".into();
+    support::outside_menus(&h, "Sign").click();
+    h.run_steps(3);
+    assert!(h.state().sign_draft.is_some());
+    assert!(h.state().sign_draft.as_ref().unwrap().error.as_ref().unwrap().contains("PKCS #11"));
+
+    // In Italian, the fields are translated to "PIN Carta" (Facoltativo) and "PIN Firma" (obbligatorio).
+    if pdfcraft_ui_egui::i18n::catalogs_embedded() {
+        h.set_option("language", "it").unwrap();
+        h.run_steps(3);
+        assert!(h.query_all_by_label("PIN Carta").next().is_some(), "PIN Carta field is shown in Italian");
+        assert!(h.query_all_by_label("PIN Firma").next().is_some(), "PIN Firma field is shown in Italian");
+    }
 }
 
 #[test]
@@ -913,4 +970,90 @@ fn signing_preserves_destination_opening_attributes() {
     assert_eq!(xattr::get(&dest, "com.apple.LaunchServices.OpenWith").unwrap(), Some(b"existing binding".to_vec()));
     assert_eq!(xattr::get(&dest, "com.apple.quarantine").unwrap(), Some(b"0082;1234;Preview;".to_vec()));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn pades_cades_and_detached_signature_formats() {
+    use pdfcraft_ui_egui::SignatureFormat;
+    let dir = dir().join("formats");
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf_out = dir.join("contract_signed.pdf");
+    let p7m_out = dir.join("contract.pdf.p7m");
+    let sig_out = dir.join("contract.pdf.sig");
+    let files = Arc::new(ScriptedFiles::answering([
+        Picked::Paths(vec![pdf_out.clone()]),
+        Picked::Paths(vec![p7m_out.clone()]),
+        Picked::Paths(vec![sig_out.clone()]),
+    ]));
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(move |cc| {
+        crate::support::install_runtime(&cc.egui_ctx);
+        let mut app = crate::control::app_with_files(files);
+        app.set_option(&egui::Context::default(), "language", "en").unwrap();
+        app.open_bytes(&egui::Context::default(), "contract.pdf", None, FIXTURE.to_vec()).expect("opens");
+        app.set_option(&egui::Context::default(), "left", "closed").unwrap();
+        app
+    });
+    h.run_steps(6);
+    let p12 = concat!(env!("CARGO_MANIFEST_DIR"), "/../sign/tests/data/ec-p256.p12");
+    let cert = pdfcraft_engine::sign::pkcs12::open(&std::fs::read(p12).unwrap(), "test").unwrap().certificate;
+    let entry = h.state_mut().add_digital_id(p12, &cert);
+
+    // 1. "sign.digital_invisible" opens the Sign dialog with rect: None and PAdES format.
+    assert!(h.execute("sign.digital_invisible"));
+    h.run_steps(2);
+    {
+        let d = h.state_mut().sign_draft.as_mut().unwrap();
+        assert_eq!((d.rect, d.certify, d.format), (None, None, SignatureFormat::Pades));
+        (d.selected, d.step, d.password) = (Some(entry), SignStep::SignAs, "test".into());
+    }
+    h.run_steps(3);
+    assert!(h.query_all_by_label("Signature format").next().is_some());
+    h.get_by_label("Apply visible graphic stamp on PDF (PAdES)").click();
+    h.run_steps(4);
+    assert!(h.state().sign_draft.as_ref().unwrap().rect.is_some(), "toggling visible graphic stamp assigns a stamp rect");
+    h.get_by_label("Apply visible graphic stamp on PDF (PAdES)").click();
+    h.run_steps(4);
+    assert!(h.state().sign_draft.as_ref().unwrap().rect.is_none(), "untoggling returns to invisible PAdES");
+
+    // Sign invisible PAdES (.pdf)
+    support::outside_menus(&h, "Sign").click();
+    h.run_steps(6);
+    assert_eq!(h.state().sign_draft, None);
+    let sig = h.state().session.get(h.state().views[0].id).unwrap().signatures.iter().find(|x| x.signed).cloned().unwrap();
+    assert!(!sig.visible, "invisible PAdES signature has visible == false");
+
+    // 2. Sign with CAdES / P7M (.p7m)
+    assert!(h.execute("sign.digital_invisible"));
+    h.run_steps(2);
+    {
+        let d = h.state_mut().sign_draft.as_mut().unwrap();
+        (d.selected, d.step, d.password, d.format) = (Some(entry), SignStep::SignAs, "test".into(), SignatureFormat::CadesP7m);
+    }
+    h.run_steps(3);
+    support::outside_menus(&h, "Sign").click();
+    h.run_steps(6);
+    assert_eq!(h.state().sign_draft, None);
+    let p7m_bytes = std::fs::read(&p7m_out).expect("CAdES .p7m file written");
+    let cms = pdfcraft_engine::sign::cms::SignedData::parse(&p7m_bytes).expect("valid CMS SignedData");
+    let doc_bytes = h.state().session.get(h.state().views[0].id).unwrap().bytes.clone();
+    assert_eq!(cms.content.as_deref(), Some(doc_bytes.as_slice()), "CAdES-BES encapsulates the document bytes");
+    assert!(cms.signer.signing_certificate, "CAdES-BES carries ESS signing-certificate-v2");
+
+    // 3. Sign with Detached (.sig)
+    assert!(h.execute("sign.digital_invisible"));
+    h.run_steps(2);
+    {
+        let d = h.state_mut().sign_draft.as_mut().unwrap();
+        (d.selected, d.step, d.password, d.format) = (Some(entry), SignStep::SignAs, "test".into(), SignatureFormat::DetachedSig);
+    }
+    h.run_steps(3);
+    support::outside_menus(&h, "Sign").click();
+    h.run_steps(6);
+    assert_eq!(h.state().sign_draft, None);
+    let sig_bytes = std::fs::read(&sig_out).expect("Detached .sig file written");
+    let alg = pdfcraft_engine::sign::keys::DigestAlg::Sha256;
+    assert!(
+        cert.public_key.verify(pdfcraft_engine::sign::keys::Scheme::Ecdsa, alg, &alg.digest(&[&doc_bytes]), &sig_bytes).unwrap(),
+        "Detached .sig raw signature verifies with the signer certificate's public key"
+    );
 }

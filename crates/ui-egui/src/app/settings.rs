@@ -154,6 +154,7 @@ pub struct Signature {
     pub signatures: Option<craft::review::ui::signature::SignatureSettings>,
     pub sign_graphic: Option<crate::sign_ui::SignGraphic>,
     pub digital_ids: Option<Vec<crate::DigitalIdEntry>>,
+    pub pkcs11_modules: Option<Vec<String>>,
     /// PEM text of each trusted certificate.
     pub trusted: Option<Vec<String>>,
     /// JSON text: the custom stamps.
@@ -710,6 +711,7 @@ pub fn import_json(text: &str) -> (PdfCraftSettings, Vec<SectionError>) {
             signatures,
             sign_graphic,
             digital_ids: r.list("digital_ids"),
+            pkcs11_modules: r.list("pkcs11_modules"),
             trusted: r.list("trusted"),
             custom_stamps: r.text("custom_stamps"),
             actions: r.text("actions"),

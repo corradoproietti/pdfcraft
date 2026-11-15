@@ -208,6 +208,7 @@ const SIGN: &[&str] = &[
     "sign.fill.initials.remove",
     SEP,
     "sign.digital",
+    "sign.digital_invisible",
     "sign.certify",
     "sign.certify_invisible",
     "form.add.signature",

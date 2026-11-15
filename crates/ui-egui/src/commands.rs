@@ -906,12 +906,18 @@ impl PdfCraftApp {
                 self.quick_tool = crate::QuickTool::SignArea { certify };
                 self.notify_tr("Drag to draw the area where the signature should appear.");
             }
+            "sign.digital_invisible" => {
+                let page = active.and_then(|i| self.views.get(i)).map_or(0, |v| v.current());
+                self.start_signing(ctx, page, None, None, None);
+            }
             "sign.certify_invisible" => {
                 let page = active.and_then(|i| self.views.get(i)).map_or(0, |v| v.current());
                 self.start_signing(ctx, page, None, None, Some(2));
             }
             "sign.validate" => {
-                let certs = self.session.trusted_certificates().to_vec();
+                let certs: Vec<_> =
+                    self.session.trusted_certificates().iter().filter(|c| !self.os_trusted.iter().any(|os| os.raw == c.raw)).cloned().collect();
+                self.os_trusted.clear();
                 self.apply_trusted_certificates(certs);
                 self.choose_right_panel(Some(RightPanel::Signatures));
             }
