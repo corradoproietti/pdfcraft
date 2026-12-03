@@ -1057,3 +1057,102 @@ fn pades_cades_and_detached_signature_formats() {
         "Detached .sig raw signature verifies with the signer certificate's public key"
     );
 }
+
+#[test]
+fn smartcard_dialog_controls_align_and_preserve_order() {
+    let mut h = harness(dir());
+    h.start_signing(0, None, None, None);
+    h.state_mut().digital_ids.push(pdfcraft_ui_egui::DigitalIdEntry {
+        path: "pkcs11:/usr/lib/libykcs11.so".into(),
+        name: "MARIO ROSSI (CIE / CNS Token)".into(),
+        issuer: "Ministero dell'Interno CA".into(),
+        email: "mario.rossi@example.org".into(),
+        expires: "2030.01.01".into(),
+        unusable: None,
+    });
+
+    // 1. Configure (PKCS #11): Browse… sits beside File, and all inputs share the control column.
+    {
+        let d = h.state_mut().sign_draft.as_mut().unwrap();
+        d.step = SignStep::Configure;
+        d.new_id.create = false;
+        d.new_id.file = "/usr/lib/x86_64-linux-gnu/opensc-pkcs11.so".into();
+    }
+    h.run_steps(4);
+    let file_rect = field(&h, "File (.p12, .pfx)").rect();
+    let browse_rect = h.get_by_label("Browse…").rect();
+    let cfg_card_rect = field(&h, "Card PIN").rect();
+    let cfg_sig_rect = field(&h, "Signature PIN").rect();
+    assert!(browse_rect.min.x >= file_rect.max.x, "Browse… sits right of path field: file={file_rect:?}, browse={browse_rect:?}");
+    assert!((browse_rect.center().y - file_rect.center().y).abs() < file_rect.height(), "Browse… aligns vertically with path field");
+    assert!((file_rect.min.x - cfg_card_rect.min.x).abs() < 2.0, "File and Card PIN align: {file_rect:?} vs {cfg_card_rect:?}");
+    assert!((cfg_card_rect.min.x - cfg_sig_rect.min.x).abs() < 2.0, "Card PIN and Signature PIN align: {cfg_card_rect:?} vs {cfg_sig_rect:?}");
+
+    // 2. Sign As (invisible PAdES): top-to-bottom order and aligned control column (including checkbox).
+    {
+        let d = h.state_mut().sign_draft.as_mut().unwrap();
+        d.step = SignStep::SignAs;
+        d.selected = Some(0);
+    }
+    h.run_steps(4);
+    let format_rect = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Signature format").rect();
+    let stamp_rect = h.get_by_label("Apply visible graphic stamp on PDF (PAdES)").rect();
+    let reason_rect = field(&h, "Reason").rect();
+    let location_rect = field(&h, "Location").rect();
+    let card_rect = field(&h, "Card PIN").rect();
+    let sig_rect = field(&h, "Signature PIN").rect();
+    for pair in [
+        ("Signature format", format_rect.min.x),
+        ("Apply visible graphic stamp", stamp_rect.min.x),
+        ("Reason", reason_rect.min.x),
+        ("Location", location_rect.min.x),
+        ("Card PIN", card_rect.min.x),
+        ("Signature PIN", sig_rect.min.x),
+    ] {
+        assert!((pair.1 - format_rect.min.x).abs() < 2.0, "{} left edge {} != Signature format {}", pair.0, pair.1, format_rect.min.x);
+    }
+    assert!(format_rect.min.y < stamp_rect.min.y);
+    assert!(stamp_rect.min.y < reason_rect.min.y);
+    assert!(reason_rect.min.y < location_rect.min.y);
+    assert!(location_rect.min.y < card_rect.min.y);
+    assert!(card_rect.min.y < sig_rect.min.y);
+
+    // 3. Toggling visible stamp opens Appearance below the toggle with visible checkbox labels in two aligned columns.
+    h.get_by_label("Apply visible graphic stamp on PDF (PAdES)").click();
+    h.run_steps(4);
+    let stamp_after = h.get_by_label("Apply visible graphic stamp on PDF (PAdES)").rect();
+    let format_after = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Signature format").rect();
+    assert!(format_after.min.y < stamp_after.min.y, "format selector remains above visible-stamp toggle");
+    let checkbox_rect = |label: &str| {
+        let cb = h
+            .get_all_by_label(label)
+            .find(|n| n.accesskit_node().role() == egui::accesskit::Role::CheckBox)
+            .unwrap_or_else(|| panic!("checkbox {label:?}"));
+        let r = cb.rect();
+        assert!(r.min.y > stamp_after.max.y, "{label} checkbox sits below the toggle");
+        assert!(
+            h.output().shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => t.galley.job.text == label && t.pos.x >= r.max.x && (t.pos.y - r.center().y).abs() < r.height(),
+                _ => false,
+            }),
+            "{label} checkbox renders its label beside the box: {r:?}"
+        );
+        r
+    };
+    let name_cb = checkbox_rect("Name");
+    let date_cb = checkbox_rect("Date");
+    let reason_cb = checkbox_rect("Reason");
+    let location_cb = checkbox_rect("Location");
+    let dn_cb = checkbox_rect("Distinguished name");
+    let labels_cb = checkbox_rect("Labels");
+    assert!(
+        (name_cb.min.x - stamp_after.min.x).abs() < 2.0
+            && (date_cb.min.x - name_cb.min.x).abs() < 2.0
+            && (reason_cb.min.x - name_cb.min.x).abs() < 2.0
+    );
+    assert!(location_cb.min.x > name_cb.max.x);
+    assert!((dn_cb.min.x - location_cb.min.x).abs() < 2.0 && (labels_cb.min.x - location_cb.min.x).abs() < 2.0);
+    let image_radio = h.get_by_label("Image").rect();
+    let choose_btn = h.get_by_label("Choose image…").rect();
+    assert!(choose_btn.min.x >= image_radio.max.x, "Choose image… sits beside Image radio: {choose_btn:?} vs {image_radio:?}");
+}

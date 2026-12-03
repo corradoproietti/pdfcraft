@@ -10,9 +10,12 @@ use craft::review::ui::signature::paint_signature;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
-use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, SelectMode, Show, ShowCollection as _, ShowContainer as _};
-use craft::ui::display::{Picture, PictureSize, Text};
-use craft::ui::form::Field;
+use craft::ui::contract::{
+    Bind, CollectionEvent, Entry, Gap, LabelKind, LabelScheme, Props as _, SelectMode, Show, ShowCollection as _, ShowContainer as _, SideLabel,
+    Sizing,
+};
+use craft::ui::display::{Picture, PictureSize, Shade, Text};
+use craft::ui::form::{Field, FieldGroup, Help};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, ThumbAspect, ThumbSize};
 use craft::ui::notices::{Notice, NoticeAction};
@@ -20,7 +23,7 @@ use craft::ui::patterns::form_dialogs::FormDialog;
 use craft::ui::pickers::Select;
 use craft::ui::primitives::PaintShape;
 use craft::ui::sections::{DialogRole, FooterButton};
-use craft::ui::style::DataColor;
+use craft::ui::style::{DataColor, TypeRole};
 use craft::ui::text::TextField;
 
 use super::{
@@ -32,6 +35,11 @@ use crate::FilePurpose;
 /// A line of explanatory text.
 fn caption(text: impl Into<String>) -> impl Show {
     Text::new(text.into())
+}
+
+/// Secondary muted caption text.
+fn muted_caption(text: impl Into<String>) -> impl Show {
+    Text::new(text.into()).role(TypeRole::Caption).shade(Shade::Muted)
 }
 
 /// The footer index of OK.
@@ -317,11 +325,31 @@ fn choose(ui: &mut egui::Ui, d: &mut SignDraft, ids: &[DigitalIdEntry], asked: &
     }
 }
 
-/// A labelled text field row.
-fn text_row(ui: &mut egui::Ui, label: &'static str, value: &mut String) {
+/// A labelled text field row that fills the control column.
+fn text_row(ui: &mut egui::Ui, label: &'static str, value: &mut String, placeholder: Option<&'static str>) {
     Field::new(label).show(ui, |ui, _| {
-        TextField::new(label, Bind::bound(&mut *value)).show(ui);
+        let mut field = TextField::new(label, Bind::bound(&mut *value)).sizing(Sizing::FillWidth);
+        if let Some(hint) = placeholder {
+            field = field.placeholder(hint);
+        }
+        field.show(ui);
     });
+}
+
+/// A labelled masked text field row that fills the control column.
+fn masked_row(ui: &mut egui::Ui, label: &'static str, value: &mut String, placeholder: Option<&'static str>, submits: bool) -> bool {
+    let mut submitted = false;
+    Field::new(label).show(ui, |ui, _| {
+        let mut field = TextField::new(label, Bind::bound(&mut *value)).masked().sizing(Sizing::FillWidth);
+        if let Some(hint) = placeholder {
+            field = field.placeholder(hint);
+        }
+        if submits {
+            field = field.submits();
+        }
+        submitted = field.show(ui).submitted;
+    });
+    submitted
 }
 
 /// Configure a Digital ID for Signing: from a file, or a new self-signed one.
@@ -331,54 +359,54 @@ fn configure(ui: &mut egui::Ui, d: &mut SignDraft, asked: &mut Asked) {
         Radio::new(false).label(tl!("Use a Digital ID from a file")).show(ui);
         Radio::new(true).label(tl!("Create a new Digital ID (self-signed, saved to a password-protected file)")).show(ui);
     });
-    if n.create {
-        text_row(ui, tl!("Name"), &mut n.name);
-        text_row(ui, tl!("Organizational Unit"), &mut n.unit);
-        text_row(ui, tl!("Organization Name"), &mut n.organization);
-        text_row(ui, tl!("Email Address"), &mut n.email);
-        Field::new(tl!("Country/Region")).show(ui, |ui, _| {
-            TextField::new(tl!("Country/Region"), Bind::bound(&mut n.country)).placeholder("US").limit(2).show(ui);
-        });
-        let entries: Vec<Entry<usize>> = KEY_ALGORITHMS.iter().enumerate().map(|(i, (label, _))| Entry::new(i, *label)).collect();
-        Field::new(tl!("Key Algorithm")).show(ui, |ui, _| {
-            Select::new(tl!("Key Algorithm"), Bind::bound(&mut n.key), &entries).show(ui);
-        });
-        for (label, value) in [(tl!("Password"), &mut n.password), (tl!("Confirm Password"), &mut n.confirm)] {
-            Field::new(label).show(ui, |ui, _| {
-                TextField::new(label, Bind::bound(&mut *value)).masked().show(ui);
+    FieldGroup::new(tl!("Digital ID")).id_salt("sign-configure-fields").show(ui, |ui, _| {
+        if n.create {
+            text_row(ui, tl!("Name"), &mut n.name, None);
+            text_row(ui, tl!("Organizational Unit"), &mut n.unit, None);
+            text_row(ui, tl!("Organization Name"), &mut n.organization, None);
+            text_row(ui, tl!("Email Address"), &mut n.email, None);
+            Field::new(tl!("Country/Region")).show(ui, |ui, _| {
+                TextField::new(tl!("Country/Region"), Bind::bound(&mut n.country)).placeholder("US").limit(2).width_chars(6).show(ui);
             });
-        }
-        caption(tl!("Valid for 5 years, for digital signatures. Self-signed IDs are usually not trusted by others.")).show(ui);
-    } else {
-        let is_pkcs11 = {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                super::is_pkcs11_module_path(&n.file)
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                false
-            }
-        };
-        Field::new(tl!("File (.p12, .pfx)")).show(ui, |ui, _| {
-            TextField::new(tl!("File (.p12, .pfx)"), Bind::bound(&mut n.file)).show(ui);
-            if Button::new(tl!("Browse…")).show(ui).clicked() {
-                asked.browse = true;
-            }
-        });
-        if is_pkcs11 {
-            Field::new(tl!("Card PIN")).show(ui, |ui, _| {
-                TextField::new(tl!("Card PIN"), Bind::bound(&mut n.file_password)).placeholder(tl!("Optional")).masked().show(ui);
+            let entries: Vec<Entry<usize>> = KEY_ALGORITHMS.iter().enumerate().map(|(i, (label, _))| Entry::new(i, *label)).collect();
+            Field::new(tl!("Key Algorithm")).show(ui, |ui, _| {
+                Select::new(tl!("Key Algorithm"), Bind::bound(&mut n.key), &entries).sizing(Sizing::FillWidth).show(ui);
             });
-            Field::new(tl!("Signature PIN")).show(ui, |ui, _| {
-                TextField::new(tl!("Signature PIN"), Bind::bound(&mut n.signature_pin)).masked().show(ui);
-            });
+            for (label, value) in [(tl!("Password"), &mut n.password), (tl!("Confirm Password"), &mut n.confirm)] {
+                masked_row(ui, label, value, None, false);
+            }
+            Field::new(tl!("Valid for 5 years, for digital signatures. Self-signed IDs are usually not trusted by others."))
+                .side(SideLabel::new().kind(LabelKind::Hidden))
+                .show(ui, |ui, _| {
+                    muted_caption(tl!("Valid for 5 years, for digital signatures. Self-signed IDs are usually not trusted by others.")).show(ui);
+                });
         } else {
-            Field::new(tl!("Password")).show(ui, |ui, _| {
-                TextField::new(tl!("Password"), Bind::bound(&mut n.file_password)).masked().show(ui);
+            let is_pkcs11 = {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    super::is_pkcs11_module_path(&n.file)
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    false
+                }
+            };
+            Field::new(tl!("File (.p12, .pfx)")).show(ui, |ui, _| {
+                Row::new().fill_width().show(ui, |ui, _| {
+                    TextField::new(tl!("File (.p12, .pfx)"), Bind::bound(&mut n.file)).sizing(Sizing::FillWidth).show(ui);
+                    if Button::new(tl!("Browse…")).show(ui).clicked() {
+                        asked.browse = true;
+                    }
+                });
             });
+            if is_pkcs11 {
+                masked_row(ui, tl!("Card PIN"), &mut n.file_password, Some(tl!("Optional")), false);
+                masked_row(ui, tl!("Signature PIN"), &mut n.signature_pin, None, false);
+            } else {
+                masked_row(ui, tl!("Password"), &mut n.file_password, None, false);
+            }
         }
-    }
+    });
     error(ui, &d.error);
 }
 
@@ -459,8 +487,8 @@ pub(super) fn detail_lines(a: &Appearance, labels: &AppearanceLabels, name: &str
 
 /// The signature as it will look: the graphic (or the name in the signature face) on white paper, left of
 /// the details `lines`, from [`detail_lines`] with the labels signing will stamp.
-fn preview(ui: &mut egui::Ui, name: &str, a: &Appearance, lines: &[String], graphic: Option<SavedSignature>) {
-    let shown = graphic.or_else(|| a.name.then(|| SavedSignature::Typed(name.to_string())));
+fn preview(ui: &mut egui::Ui, name: &str, a: &Appearance, lines: &[String], graphic: Option<&SavedSignature>) {
+    let shown = graphic.cloned().or_else(|| a.name.then(|| SavedSignature::Typed(name.to_string())));
     if shown.is_none() && lines.is_empty() {
         return;
     }
@@ -487,6 +515,16 @@ fn preview(ui: &mut egui::Ui, name: &str, a: &Appearance, lines: &[String], grap
     });
 }
 
+/// A stack of checkboxes inside an appearance column.
+fn checkbox_column(ui: &mut egui::Ui, items: &mut [(&'static str, &mut bool)], inline: bool) {
+    let stack = if inline { Stack::new().labels(LabelScheme::Inline) } else { Stack::new() };
+    stack.show(ui, |ui, _| {
+        for (label, value) in &mut *items {
+            Checkbox::new(Bind::bound(&mut **value)).label(*label).show(ui);
+        }
+    });
+}
+
 /// Sign as: appearance, graphic, permissions, reason, location and the ID's password.
 fn sign_as(
     ui: &mut egui::Ui,
@@ -502,125 +540,125 @@ fn sign_as(
         return;
     };
     let in_os_key_store = entry.path.starts_with("keychain:") || entry.path.starts_with("windows:");
-    if d.format == SignatureFormat::Pades {
-        if d.rect.is_some() || d.field.is_some() {
-            let graphic = graphic_of(saved, &d.graphic);
-            let (labels, in_english) = appearance_labels(crate::i18n::current());
-            let lines = detail_lines(&d.appearance, &labels, &entry.name, &d.reason, &d.location, date);
-            preview(ui, &entry.name, &d.appearance, &lines, graphic);
-            if in_english && d.appearance.labels {
-                caption(english_note).show(ui);
+    FieldGroup::new(tl!("Digital signature")).id_salt("sign-as-fields").show(ui, |ui, _| {
+        if d.certify.is_none() && d.field.is_none() {
+            let entries = [
+                Entry::new(SignatureFormat::Pades, tl!("PAdES — Native PDF signature (.pdf)")),
+                Entry::new(SignatureFormat::CadesP7m, tl!("CAdES / P7M — Cryptographic envelope (.p7m)")),
+                Entry::new(SignatureFormat::DetachedSig, tl!("Detached — Standalone signature (.sig)")),
+            ];
+            let mut format_field = Field::new(tl!("Signature format"));
+            if d.format != SignatureFormat::Pades {
+                let desc = match d.format {
+                    SignatureFormat::CadesP7m => {
+                        tl!("Saves a CAdES-BES (.p7m) cryptographic envelope containing the PDF document and the signer's certificate.")
+                    }
+                    SignatureFormat::DetachedSig => tl!("Saves a detached binary signature (.sig) for the PDF document."),
+                    SignatureFormat::Pades => "",
+                };
+                format_field = format_field.help(Help::Text(desc.into()));
             }
-            let a = &mut d.appearance;
-            for (label, value) in [
-                (tl!("Name"), &mut a.name),
-                (tl!("Date"), &mut a.date),
-                (tl!("Reason"), &mut a.reason),
-                (tl!("Location"), &mut a.location),
-                (tl!("Distinguished name"), &mut a.distinguished_name),
-                (tl!("Labels"), &mut a.labels),
-            ] {
-                Checkbox::new(Bind::bound(value)).label(label).show(ui);
-            }
-            // Acrobat: Configure Signature Appearance, Text, Draw or Image.
-            let mut choice = match d.graphic {
-                SignGraphic::Name => 0u8,
-                SignGraphic::FillSign => 1,
-                SignGraphic::Image(_) => 2,
-            };
-            RadioGroup::new(tl!("Graphic"), Bind::bound(&mut choice)).show(ui, |ui, _| {
-                Radio::new(0u8).label(tl!("Signer's name")).show(ui);
-                Radio::new(1u8).label(tl!("Fill & Sign signature")).enabled(saved.is_some()).show(ui);
-                Radio::new(2u8).label(tl!("Image")).enabled(d.image.is_some()).show(ui);
+            format_field.show(ui, |ui, _| {
+                Select::new(tl!("Signature format"), Bind::bound(&mut d.format), &entries).sizing(Sizing::FillWidth).show(ui);
             });
-            d.graphic = match (choice, &d.image, &d.graphic) {
-                (0, _, _) => SignGraphic::Name,
-                (1, _, _) if saved.is_some() => SignGraphic::FillSign,
-                (2, _, SignGraphic::Image(current)) => SignGraphic::Image(current.clone()),
-                (2, Some(image), _) => SignGraphic::Image(image.clone()),
-                (_, _, current) => current.clone(),
-            };
-            if Button::new(tl!("Choose image…")).show(ui).clicked() {
-                asked.image = true;
+            if d.format == SignatureFormat::Pades {
+                let mut visible_stamp = d.rect.is_some();
+                Checkbox::new(Bind::bound(&mut visible_stamp)).label(tl!("Apply visible graphic stamp on PDF (PAdES)")).show(ui);
+                if visible_stamp != d.rect.is_some() {
+                    d.rect = if visible_stamp { Some([36.0, 36.0, 236.0, 96.0]) } else { None };
+                }
             }
-        } else {
-            caption(tl!("The signature will be invisible.")).show(ui);
         }
-    } else {
-        let desc = match d.format {
-            SignatureFormat::CadesP7m => {
-                tl!("Saves a CAdES-BES (.p7m) cryptographic envelope containing the PDF document and the signer's certificate.")
-            }
-            SignatureFormat::DetachedSig => tl!("Saves a detached binary signature (.sig) for the PDF document."),
-            SignatureFormat::Pades => "",
-        };
-        caption(desc).show(ui);
-    }
-    if d.certify.is_none() && d.field.is_none() {
-        let entries = [
-            Entry::new(SignatureFormat::Pades, tl!("PAdES — Native PDF signature (.pdf)")),
-            Entry::new(SignatureFormat::CadesP7m, tl!("CAdES / P7M — Cryptographic envelope (.p7m)")),
-            Entry::new(SignatureFormat::DetachedSig, tl!("Detached — Standalone signature (.sig)")),
-        ];
-        Field::new(tl!("Signature format")).show(ui, |ui, _| {
-            Select::new(tl!("Signature format"), Bind::bound(&mut d.format), &entries).show(ui);
-        });
+        if let Some(current) = d.certify {
+            let label = |p: u8| match p {
+                1 => tl!("No changes allowed"),
+                3 => tl!("Annotations, form fill-in, and digital signatures"),
+                _ => tl!("Form fill-in and digital signatures"),
+            };
+            let entries: Vec<Entry<u8>> = [1u8, 2, 3].into_iter().map(|p| Entry::new(p, label(p))).collect();
+            let mut permitted = current;
+            Field::new(tl!("Permitted actions after certifying")).show(ui, |ui, _| {
+                Select::new(tl!("Permitted actions after certifying"), Bind::bound(&mut permitted), &entries).sizing(Sizing::FillWidth).show(ui);
+            });
+            d.certify = Some(permitted);
+        }
         if d.format == SignatureFormat::Pades {
-            let mut visible_stamp = d.rect.is_some();
-            Checkbox::new(Bind::bound(&mut visible_stamp)).label(tl!("Apply visible graphic stamp on PDF (PAdES)")).show(ui);
-            if visible_stamp != d.rect.is_some() {
-                d.rect = if visible_stamp { Some([36.0, 36.0, 236.0, 96.0]) } else { None };
+            if d.rect.is_some() || d.field.is_some() {
+                let graphic = graphic_of(saved, &d.graphic);
+                let (labels, in_english) = appearance_labels(crate::i18n::current());
+                let lines = detail_lines(&d.appearance, &labels, &entry.name, &d.reason, &d.location, date);
+                if graphic.is_some() || d.appearance.name || !lines.is_empty() {
+                    Field::new(tl!("Signature preview")).side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
+                        preview(ui, &entry.name, &d.appearance, &lines, graphic.as_ref());
+                    });
+                }
+                if in_english && d.appearance.labels {
+                    Field::new(english_note.to_owned()).side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
+                        muted_caption(english_note).show(ui);
+                    });
+                }
+                let a = &mut d.appearance;
+                let mut left = [(tl!("Name"), &mut a.name), (tl!("Date"), &mut a.date), (tl!("Reason"), &mut a.reason)];
+                let mut right =
+                    [(tl!("Location"), &mut a.location), (tl!("Distinguished name"), &mut a.distinguished_name), (tl!("Labels"), &mut a.labels)];
+                Row::new().gap(Gap::Section).show(ui, |ui, _| {
+                    checkbox_column(ui, &mut left, false);
+                    // Keep the first column aligned under the form's control column, without re-indenting the second.
+                    checkbox_column(ui, &mut right, true);
+                });
+                // Acrobat: Configure Signature Appearance, Text, Draw or Image.
+                let mut choice = match d.graphic {
+                    SignGraphic::Name => 0u8,
+                    SignGraphic::FillSign => 1,
+                    SignGraphic::Image(_) => 2,
+                };
+                Field::new(tl!("Graphic")).show(ui, |ui, _| {
+                    RadioGroup::new(tl!("Graphic"), Bind::bound(&mut choice)).show(ui, |ui, _| {
+                        Stack::new().show(ui, |ui, _| {
+                            Radio::new(0u8).label(tl!("Signer's name")).show(ui);
+                            Radio::new(1u8).label(tl!("Fill & Sign signature")).enabled(saved.is_some()).show(ui);
+                            Row::new().show(ui, |ui, _| {
+                                Radio::new(2u8).label(tl!("Image")).enabled(d.image.is_some()).show(ui);
+                                if Button::new(tl!("Choose image…")).show(ui).clicked() {
+                                    asked.image = true;
+                                }
+                            });
+                        });
+                    });
+                });
+                d.graphic = match (choice, &d.image, &d.graphic) {
+                    (0, _, _) => SignGraphic::Name,
+                    (1, _, _) if saved.is_some() => SignGraphic::FillSign,
+                    (2, _, SignGraphic::Image(current)) => SignGraphic::Image(current.clone()),
+                    (2, Some(image), _) => SignGraphic::Image(image.clone()),
+                    (_, _, current) => current.clone(),
+                };
+            } else {
+                Field::new(tl!("The signature will be invisible.")).side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
+                    muted_caption(tl!("The signature will be invisible.")).show(ui);
+                });
             }
+            text_row(ui, tl!("Reason"), &mut d.reason, Some(tl!("Optional")));
+            text_row(ui, tl!("Location"), &mut d.location, Some(tl!("Optional")));
         }
-    }
-    if let Some(current) = d.certify {
-        let label = |p: u8| match p {
-            1 => tl!("No changes allowed"),
-            3 => tl!("Annotations, form fill-in, and digital signatures"),
-            _ => tl!("Form fill-in and digital signatures"),
-        };
-        let entries: Vec<Entry<u8>> = [1u8, 2, 3].into_iter().map(|p| Entry::new(p, label(p))).collect();
-        let mut permitted = current;
-        Field::new(tl!("Permitted actions after certifying")).show(ui, |ui, _| {
-            Select::new(tl!("Permitted actions after certifying"), Bind::bound(&mut permitted), &entries).show(ui);
-        });
-        d.certify = Some(permitted);
-    }
-    if d.format == SignatureFormat::Pades {
-        for (label, value) in [(tl!("Reason"), &mut d.reason), (tl!("Location"), &mut d.location)] {
-            Field::new(label).show(ui, |ui, _| {
-                TextField::new(label, Bind::bound(&mut *value)).placeholder(tl!("Optional")).show(ui);
-            });
-        }
-    }
-    if in_os_key_store {
-        let note = if entry.path.starts_with("windows:") {
-            tl!("The key is in the Windows certificate store, which may ask to allow PdfCraft to use it.")
-        } else {
-            tl!("The key is in the macOS Keychain, which may ask to allow PdfCraft to use it.")
-        };
-        Notice::new(Tone::Info, note).show(ui);
-    } else if entry.path.starts_with("pkcs11:") {
-        Field::new(tl!("Card PIN")).show(ui, |ui, _| {
-            let out = TextField::new(tl!("Card PIN"), Bind::bound(&mut d.password)).placeholder(tl!("Optional")).masked().submits().show(ui);
-            if out.submitted {
+        if in_os_key_store {
+            let note = if entry.path.starts_with("windows:") {
+                tl!("The key is in the Windows certificate store, which may ask to allow PdfCraft to use it.")
+            } else {
+                tl!("The key is in the macOS Keychain, which may ask to allow PdfCraft to use it.")
+            };
+            Notice::new(Tone::Info, note).show(ui);
+        } else if entry.path.starts_with("pkcs11:") {
+            if masked_row(ui, tl!("Card PIN"), &mut d.password, Some(tl!("Optional")), true) {
                 asked.submit = true;
             }
-        });
-        Field::new(tl!("Signature PIN")).show(ui, |ui, _| {
-            let out = TextField::new(tl!("Signature PIN"), Bind::bound(&mut d.signature_pin)).masked().submits().show(ui);
-            if out.submitted {
+            if masked_row(ui, tl!("Signature PIN"), &mut d.signature_pin, None, true) {
                 asked.submit = true;
             }
-        });
-    } else {
-        Field::new(tl!("Digital ID password")).show(ui, |ui, _| {
+        } else if masked_row(ui, tl!("Digital ID password"), &mut d.password, None, true) {
             // PLAN: `submits()` is assumed to make Enter report `EditResponse::submitted`.
-            let out = TextField::new(tl!("Digital ID password"), Bind::bound(&mut d.password)).masked().submits().show(ui);
-            if out.submitted {
-                asked.submit = true;
-            }
-        });
-    }
+            asked.submit = true;
+        }
+    });
     error(ui, &d.error);
 }
