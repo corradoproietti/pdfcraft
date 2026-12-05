@@ -37,9 +37,12 @@ fn caption(text: impl Into<String>) -> impl Show {
     Text::new(text.into())
 }
 
-/// Secondary muted caption text.
-fn muted_caption(text: impl Into<String>) -> impl Show {
-    Text::new(text.into()).role(TypeRole::Caption).shade(Shade::Muted)
+/// Secondary muted caption text aligned under a [`FieldGroup`]'s control column without duplicating
+/// the accessible text label (`Field`'s hidden side label stays empty so only `Text` reports it).
+fn aligned_caption(ui: &mut egui::Ui, text: &'static str) {
+    Field::new("").side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
+        Text::new(text).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+    });
 }
 
 /// The footer index of OK.
@@ -375,11 +378,7 @@ fn configure(ui: &mut egui::Ui, d: &mut SignDraft, asked: &mut Asked) {
             for (label, value) in [(tl!("Password"), &mut n.password), (tl!("Confirm Password"), &mut n.confirm)] {
                 masked_row(ui, label, value, None, false);
             }
-            Field::new(tl!("Valid for 5 years, for digital signatures. Self-signed IDs are usually not trusted by others."))
-                .side(SideLabel::new().kind(LabelKind::Hidden))
-                .show(ui, |ui, _| {
-                    muted_caption(tl!("Valid for 5 years, for digital signatures. Self-signed IDs are usually not trusted by others.")).show(ui);
-                });
+            aligned_caption(ui, tl!("Valid for 5 years, for digital signatures. Self-signed IDs are usually not trusted by others."));
         } else {
             let is_pkcs11 = {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -532,7 +531,7 @@ fn sign_as(
     ids: &[DigitalIdEntry],
     saved: Option<&SavedSignature>,
     date: &str,
-    english_note: &str,
+    english_note: &'static str,
     asked: &mut Asked,
 ) {
     let Some(entry) = d.selected.and_then(|i| ids.get(i)) else {
@@ -588,14 +587,12 @@ fn sign_as(
                 let (labels, in_english) = appearance_labels(crate::i18n::current());
                 let lines = detail_lines(&d.appearance, &labels, &entry.name, &d.reason, &d.location, date);
                 if graphic.is_some() || d.appearance.name || !lines.is_empty() {
-                    Field::new(tl!("Signature preview")).side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
+                    Field::new("").side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
                         preview(ui, &entry.name, &d.appearance, &lines, graphic.as_ref());
                     });
                 }
                 if in_english && d.appearance.labels {
-                    Field::new(english_note.to_owned()).side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
-                        muted_caption(english_note).show(ui);
-                    });
+                    aligned_caption(ui, english_note);
                 }
                 let a = &mut d.appearance;
                 let mut left = [(tl!("Name"), &mut a.name), (tl!("Date"), &mut a.date), (tl!("Reason"), &mut a.reason)];
@@ -634,9 +631,7 @@ fn sign_as(
                     (_, _, current) => current.clone(),
                 };
             } else {
-                Field::new(tl!("The signature will be invisible.")).side(SideLabel::new().kind(LabelKind::Hidden)).show(ui, |ui, _| {
-                    muted_caption(tl!("The signature will be invisible.")).show(ui);
-                });
+                aligned_caption(ui, tl!("The signature will be invisible."));
             }
             text_row(ui, tl!("Reason"), &mut d.reason, Some(tl!("Optional")));
             text_row(ui, tl!("Location"), &mut d.location, Some(tl!("Optional")));

@@ -1097,6 +1097,9 @@ fn smartcard_dialog_controls_align_and_preserve_order() {
     h.run_steps(4);
     let format_rect = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Signature format").rect();
     let stamp_rect = h.get_by_label("Apply visible graphic stamp on PDF (PAdES)").rect();
+    let invisible_notes: Vec<_> = h.query_all_by_label("The signature will be invisible.").collect();
+    assert_eq!(invisible_notes.len(), 1, "note renders one accessible node without duplicate hidden Field label");
+    let invisible_rect = invisible_notes[0].rect();
     let reason_rect = field(&h, "Reason").rect();
     let location_rect = field(&h, "Location").rect();
     let card_rect = field(&h, "Card PIN").rect();
@@ -1104,6 +1107,7 @@ fn smartcard_dialog_controls_align_and_preserve_order() {
     for pair in [
         ("Signature format", format_rect.min.x),
         ("Apply visible graphic stamp", stamp_rect.min.x),
+        ("Invisible note", invisible_rect.min.x),
         ("Reason", reason_rect.min.x),
         ("Location", location_rect.min.x),
         ("Card PIN", card_rect.min.x),
