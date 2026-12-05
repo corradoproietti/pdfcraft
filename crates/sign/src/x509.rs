@@ -772,9 +772,7 @@ pub fn os_trusted_certificates() -> Vec<Certificate> {
                 let Ok(store) = CertStore::open(kind, name) else { continue };
                 let Ok(contexts) = store.find_all() else { continue };
                 for ctx in contexts {
-                    if let Ok(der) = ctx.as_der()
-                        && let Ok(cert) = Certificate::parse(&der)
-                    {
+                    if let Ok(cert) = Certificate::parse(ctx.as_der()) {
                         add(cert);
                     }
                 }
