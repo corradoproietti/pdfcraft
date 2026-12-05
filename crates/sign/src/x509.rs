@@ -726,54 +726,58 @@ pub fn load_certificates_tolerant(bytes: &[u8]) -> Vec<Certificate> {
 /// certificate directories such as `/usr/local/share/ca-certificates` on Linux).
 pub fn os_trusted_certificates() -> Vec<Certificate> {
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut add = |cert: Certificate| {
-        if seen.insert(cert.raw.clone()) {
-            out.push(cert);
-        }
-    };
 
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(any(unix, target_os = "windows"))]
     {
-        for dir in [
-            "/usr/local/share/ca-certificates",
-            "/etc/ca-certificates/trust-source/anchors",
-            "/etc/pki/ca-trust/source/anchors",
-            "/usr/share/pki/ca-trust-source/anchors",
-        ] {
-            collect_ca_dir(std::path::Path::new(dir), 0, &mut add);
+        let mut seen = std::collections::HashSet::new();
+        let mut add = |cert: Certificate| {
+            if seen.insert(cert.raw.clone()) {
+                out.push(cert);
+            }
+        };
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            for dir in [
+                "/usr/local/share/ca-certificates",
+                "/etc/ca-certificates/trust-source/anchors",
+                "/etc/pki/ca-trust/source/anchors",
+                "/usr/share/pki/ca-trust-source/anchors",
+            ] {
+                collect_ca_dir(std::path::Path::new(dir), 0, &mut add);
+            }
+            // System CA bundle (first one found).
+            for bundle in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"] {
+                let path = std::path::Path::new(bundle);
+                if let Some(bytes) = read_bounded_file(path) {
+                    for cert in load_certificates_tolerant(&bytes) {
+                        add(cert);
+                    }
+                    break;
+                }
+            }
         }
-        // System CA bundle (first one found).
-        for bundle in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"] {
-            let path = std::path::Path::new(bundle);
-            if let Some(bytes) = read_bounded_file(path) {
+
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(bytes) = read_bounded_file(std::path::Path::new("/etc/ssl/cert.pem")) {
                 for cert in load_certificates_tolerant(&bytes) {
                     add(cert);
                 }
-                break;
             }
         }
-    }
 
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(bytes) = read_bounded_file(std::path::Path::new("/etc/ssl/cert.pem")) {
-            for cert in load_certificates_tolerant(&bytes) {
-                add(cert);
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        use rustls_cng::store::{CertStore, CertStoreType};
-        for kind in [CertStoreType::CurrentUser, CertStoreType::LocalMachine] {
-            for name in ["Root", "CA"] {
-                let Ok(store) = CertStore::open(kind, name) else { continue };
-                let Ok(contexts) = store.find_all() else { continue };
-                for ctx in contexts {
-                    if let Ok(cert) = Certificate::parse(ctx.as_der()) {
-                        add(cert);
+        #[cfg(target_os = "windows")]
+        {
+            use rustls_cng::store::{CertStore, CertStoreType};
+            for kind in [CertStoreType::CurrentUser, CertStoreType::LocalMachine] {
+                for name in ["Root", "CA"] {
+                    let Ok(store) = CertStore::open(kind, name) else { continue };
+                    let Ok(contexts) = store.find_all() else { continue };
+                    for ctx in contexts {
+                        if let Ok(cert) = Certificate::parse(ctx.as_der()) {
+                            add(cert);
+                        }
                     }
                 }
             }
